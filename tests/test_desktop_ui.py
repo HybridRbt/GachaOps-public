@@ -3,6 +3,7 @@ import importlib.util
 import json
 import math
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import time
@@ -1076,6 +1077,60 @@ class DesktopUiTests(unittest.TestCase):
                 self.assertEqual(window.session, previous_session)
                 self.assertFalse(window.recheck_timer.isActive(), 'Check completion must not loop')
                 self.assertTrue(window.problems_box.isVisibleTo(window.table_card), 'Precheck must preserve previous failures')
+                window.recheck_timer.stop(); window.close()
+
+            with patch.object(desktop, 'workspace_root', return_value=root), \
+                 patch.object(desktop, 'elevation_report', return_value={'elevated': True}), \
+                 patch.object(desktop, 'PREVIEW_FACTORY', exercise, create=True), \
+                 patch.object(QApplication, 'exec', return_value=0), \
+                 patch('sys.argv', ['desktop-test', '--config', str(path)]):
+                self.assertEqual(desktop.main(), 0)
+
+        self._release_qt()
+
+    def test_check_progress_hint_names_current_assistant_and_elapsed(self):
+        # While the check worker runs, the checklist names the assistant
+        # being checked with live elapsed seconds (issue #28): the worker
+        # records start events in the session's check-progress.jsonl and
+        # the poll keeps the line current instead of a static placeholder.
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtCore import QProcess
+        from PySide6.QtWidgets import QApplication, QLabel
+        from gachaops import desktop
+
+        class Process:
+            active = True
+            def state(self):
+                return QProcess.ProcessState.Running if self.active else QProcess.ProcessState.NotRunning
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / 'fixture.json'
+            path.write_text(json.dumps(dict(schema_version=1, assistants=[dict(
+                id='girls-frontline-2', adapter='maa-gf2',
+                installation_root=str(root), enabled=True)])), encoding='utf-8')
+
+            def exercise(window):
+                window.timer.stop(); window.recheck_timer.stop()
+                check = root / 'runs' / 'gui-check-fixture'
+                check.mkdir(parents=True)
+                window.process = Process(); window.action = 'check-assistants'
+                window.session = check
+                started = (datetime.now(timezone.utc) - timedelta(seconds=3)).isoformat()
+                (check / 'check-progress.jsonl').write_text(
+                    json.dumps({'event': 'start', 'id': 'girls-frontline-2', 'utc': started},
+                               ensure_ascii=False) + '\n', encoding='utf-8')
+                window.refresh_checklist()
+                hint = window.check_progress_hint
+                self.assertIn('少女前线2', hint.text())
+                self.assertRegex(hint.text(), r'已用 \d+ 秒')
+                self.assertNotIn('已用 0 秒', hint.text())
+                # Without any progress events yet the line stays neutral.
+                window.session = root / 'runs' / 'gui-empty-fixture'
+                window.session.mkdir(parents=True)
+                window.refresh_check_progress()
+                self.assertEqual(window.check_progress_hint.text(), '正在检查…')
+                window.process.active = False
                 window.recheck_timer.stop(); window.close()
 
             with patch.object(desktop, 'workspace_root', return_value=root), \

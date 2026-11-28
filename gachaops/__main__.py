@@ -13,7 +13,7 @@ from .ok_adapter import prepare, verify_manifest
 from .probe import probe_runtime
 from .recovery import read_state, save, RecoveryRequired
 from .ok_trial import execute_trial
-from .assistants import load_assistants, check_assistants, run_assistants
+from .assistants import load_assistants, check_assistants, run_assistants, CheckProgressWriter
 from .app_paths import state_directory, workspace_root, preview_migration, migrate_data
 
 
@@ -82,7 +82,8 @@ def main():
                 raise ConfigError("--config required for assistants")
             data = load_assistants(args.config)
             if args.action == "check-assistants":
-                report = check_assistants(data)
+                report = check_assistants(data, progress=CheckProgressWriter(
+                    Path(args.output) / 'check-progress.jsonl'))
                 print(json.dumps(report, ensure_ascii=False, indent=2))
                 return 2 if any(r['status'] == 'blocked' for r in report['assistants']) else 0
             cancel = Path(args.cancel_file) if args.cancel_file else None

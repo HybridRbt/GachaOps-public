@@ -1549,6 +1549,7 @@ def main():
             while self.checklist.count():
                 item = self.checklist.takeAt(0)
                 if item.widget(): item.widget().deleteLater()
+            self.check_progress_hint = None
             warnings, passes = [], []
             elevated = elevation_report().get('elevated')
             if self.recovery_locked():
@@ -1593,8 +1594,10 @@ def main():
                 if ready:
                     passes.insert(0, (f"已就绪：{'、'.join(NAMES.get(r['id'], r['id']) for r in ready)}", None))
             if self.busy_check():
-                hint = QLabel('正在检查…'); hint.setStyleSheet('color: #94a3b8;')
+                self.check_progress_hint = hint = QLabel('正在检查…')
+                hint.setStyleSheet('color: #94a3b8;')
                 self.checklist.addWidget(hint)
+                self.refresh_check_progress()
                 return
             if warnings:
                 self.check_collapsed = False
@@ -2126,10 +2129,42 @@ def main():
             except (OSError, ValueError, KeyError):
                 return None
 
+        def refresh_check_progress(self):
+            # Live check progress (issue #28): the worker records start
+            # events in the session's check-progress.jsonl; the poll keeps
+            # this line current so the user sees which assistant is being
+            # checked and for how long instead of a static placeholder.
+            # Display only — nothing here changes what the check verifies.
+            label = getattr(self, 'check_progress_hint', None)
+            if label is None:
+                return
+            text = '正在检查…'
+            if self.session is not None:
+                from datetime import datetime
+                try:
+                    events = [json.loads(line) for line
+                              in (self.session / 'check-progress.jsonl')
+                              .read_text(encoding='utf-8').splitlines() if line.strip()]
+                except (OSError, ValueError):
+                    events = []
+                starts = [e for e in events if isinstance(e, dict) and e.get('event') == 'start']
+                if starts:
+                    latest = starts[-1]
+                    name = NAMES.get(latest.get('id'), latest.get('id') or '')
+                    try:
+                        elapsed = int(max(0, time.time()
+                                          - datetime.fromisoformat(latest['utc']).timestamp()))
+                        text = f'正在检查：{name}（已用 {elapsed} 秒）'
+                    except (KeyError, ValueError):
+                        pass
+            label.setText(text)
+
         def poll(self):
             if not self.busy(): self.refresh_controls()
             if self.session is None: return
             try:
+                if self.action == 'check-assistants':
+                    self.refresh_check_progress()
                 if self.action == 'run-assistants':
                     self.poll_log()
                 summaries = list(self.session.glob('assistants-*/summary.json'))
