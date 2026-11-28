@@ -96,6 +96,25 @@ class ResultDetailsTests(unittest.TestCase):
         self.assertIn('task-1', text)
         self.assertNotIn('具体原因未确认', text)
 
+    def test_outer_cleanup_reason_and_task_reason_render_separately(self):
+        # The run-level reason (ownership/cleanup) and the completion's own
+        # reason are different facts: each renders, deduped when equal, and
+        # a known task cause never removes the cleanup/quarantine duty.
+        from gachaops import maaend
+        completion = maaend.evaluate([], [], 0, 123, '全套日常')
+        self.assertTrue(completion['cause_observed'])
+        result = {'id': 'endfield', 'status': 'ownership_or_cleanup_unconfirmed',
+                  'reason': 'game_job_inheritance_unconfirmed',
+                  'completion': completion}
+        text = details_for(result)['text']
+        self.assertIn('game_job_inheritance_unconfirmed', text)
+        self.assertIn(completion['reason'], text)
+        self.assertIn('清理未确认时，仍需先核对并解除隔离', text)
+        self.assertNotIn('具体原因未确认', text)
+        # The same string in both places renders once.
+        same = dict(result, reason=completion['reason'])
+        self.assertEqual(details_for(same)['text'].count(completion['reason']), 1)
+
     def test_known_errors_and_success_do_not_offer_speculative_checks(self):
         for result in [
             {'status': 'partial_failure', 'completion': {'failed_applications': ['任务A'],

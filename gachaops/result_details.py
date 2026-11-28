@@ -70,9 +70,14 @@ def details_for(result, summary_path=None):
         messages.append(str(result['error']))
     if messages:
         lines += ['', '助手或运行器报告：', *map(str, messages)]
-    reason = completion.get('reason') or result.get('reason')
-    if reason:
-        lines += ['', '结果未确认的记录：', str(reason)]
+    task_reason = completion.get('reason')
+    run_reason = result.get('reason')
+    if task_reason:
+        lines += ['', '结果未确认的记录：', str(task_reason)]
+    if run_reason and run_reason != task_reason:
+        # The run-level reason (ownership, cleanup) is a different fact
+        # from the completion's own; both render, deduped when identical.
+        lines += ['', '本轮运行或清理未确认：', str(run_reason)]
     corruption = completion.get('log_corruption')
     if corruption:
         lines += ['', '原生日志损坏：'
@@ -82,25 +87,28 @@ def details_for(result, summary_path=None):
             lines.append(f'审计记录：{corruption["audit_path"]}')
     unsuccessful = result.get('status') not in {'success', 'disabled', 'running', 'starting', 'cancelled', 'nothing_enabled'}
     # A reason marked cause_observed was derived from the run's own callbacks
-    # (issue #30): it names the concrete cause, so the canned speculation
-    # block must not dilute it. Bare technical tokens keep today's behavior.
-    # A named aborted task is itself a verified cause: the assistant's own
-    # callback said it force-stopped that task, so the speculative block
-    # must not dilute it (the same courtesy plain unexplained failures
-    # deliberately do not get).
-    known_cause = ((bool(reason) and completion.get('cause_observed') is True)
+    # (issue #30): it names the concrete cause, so the canned task-diagnosis
+    # speculation must not dilute it. Bare technical tokens keep today's
+    # behavior. A named aborted task is itself a verified cause the same
+    # way. These flags govern the TASK diagnosis only — never the
+    # cleanup/quarantine duty below, which follows the run's own state.
+    known_cause = ((bool(task_reason) and completion.get('cause_observed') is True)
                    or bool(aborted))
     unknown_cause = unsuccessful and (result.get('cause_unknown') is True or (
         not messages and not known_cause and (
-            not reason or completion.get('status') == 'completion_unconfirmed')))
+            not task_reason and not run_reason or completion.get('status') == 'completion_unconfirmed')))
     if unknown_cause:
         lines += ['', '具体原因未确认：助手未提供可核实的原因。']
         lines += ['', '可手动检查以下可能情况：',
                   '• 助手更新后，可能需要手动打开一次并确认更新提示。',
                   '• 游戏可能正在更新，或等待登录、公告等确认。',
                   '• 助手可能有其他弹窗，或当前配置需要处理。',
-                  '以上是可能原因，并非已确认的诊断。',
-                  '处理后退出助手，再尝试运行 GachaOps；清理未确认时，仍需先核对并解除隔离。']
+                  '以上是可能原因，并非已确认的诊断。']
+    if unknown_cause or result.get('status') in {'ownership_or_cleanup_unconfirmed',
+                                                 'stopped_cleanup_unconfirmed'}:
+        # Knowing why the tasks failed never discharges the user from
+        # verifying cleanup and lifting the quarantine.
+        lines += ['', '处理后退出助手，再尝试运行 GachaOps；清理未确认时，仍需先核对并解除隔离。']
     routine = completion.get('routine_errors') or []
     if routine:
         # Routine log noise never failed this run; show it as a note with

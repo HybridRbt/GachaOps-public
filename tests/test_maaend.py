@@ -194,6 +194,20 @@ class MaaEndTests(unittest.TestCase):
             native.write_text('\n'.join(frames[1:] + shared) + '\n', encoding='utf-8')
             self.assertEqual(maaend.observe(cursor, 0, 123, [owner, agent])['status'], 'completion_unconfirmed')
 
+    def test_observed_flag_never_attaches_to_decided_outcomes(self):
+        # The flag marks a task-level cause for an UNCONFIRMED round only;
+        # decided outcomes (success, partial_failure, failed) never carry
+        # it, whatever their reasons.
+        for failed in (False, True):
+            frames, logs = cycle(failed)
+            result = maaend.evaluate(frames, logs, 0, 123, '全套日常')
+            self.assertEqual(result['status'], 'partial_failure' if failed else 'success')
+            self.assertNotIn('cause_observed', result)
+        frames, logs = cycle()
+        result = maaend.evaluate(frames, logs, 1, 123, '全套日常')
+        self.assertEqual(result['status'], 'failed')
+        self.assertNotIn('cause_observed', result)
+
     def test_unconfirmed_reason_covers_every_evidence_gap(self):
         # Whatever makes the round unconfirmed must appear in the reason:
         # the review round showed the flag set while the reason named only
