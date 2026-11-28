@@ -76,8 +76,13 @@ def details_for(result, summary_path=None):
         if corruption.get('audit_path'):
             lines.append(f'审计记录：{corruption["audit_path"]}')
     unsuccessful = result.get('status') not in {'success', 'disabled', 'running', 'starting', 'cancelled', 'nothing_enabled'}
+    # A reason marked cause_observed was derived from the run's own callbacks
+    # (issue #30): it names the concrete cause, so the canned speculation
+    # block must not dilute it. Bare technical tokens keep today's behavior.
+    known_cause = bool(reason) and completion.get('cause_observed') is True
     unknown_cause = unsuccessful and (result.get('cause_unknown') is True or (
-        not messages and (not reason or completion.get('status') == 'completion_unconfirmed')))
+        not messages and not known_cause and (
+            not reason or completion.get('status') == 'completion_unconfirmed')))
     if unknown_cause:
         lines += ['', '具体原因未确认：助手未提供可核实的原因。']
         lines += ['', '可手动检查以下可能情况：',

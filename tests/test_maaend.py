@@ -29,6 +29,16 @@ def cycle(failed=False):
                 gui('实例 全套日常: 任务已提交, task_ids: [1,2]'), gui('自动执行任务完成，关闭自身')]
 
 
+def cancelled_event(identity, entry=None, pid=123):
+    # Real force-stop rows (issue #30) arrive as a Succeeded event whose
+    # details carry extra hash/uuid fields plus reason=cancelled.
+    details = {'hash': '0123456789abcdef0123456789abcdef', 'uuid': 'fixture-uuid',
+               'reason': 'cancelled', 'task_id': identity,
+               'entry': f'task-{identity}' if entry is None else entry}
+    return frame('[Utils/EventDispatcher.hpp][L65][notify] !!!OnEventNotify!!! [handle=true] '
+                 f'[msg=Tasker.Task.Succeeded] [details=' + json.dumps(details) + ']', pid)
+
+
 class MaaEndTests(unittest.TestCase):
     def test_complete_batch_and_partial_failure(self):
         for failed in (False, True):
@@ -36,6 +46,58 @@ class MaaEndTests(unittest.TestCase):
             result = maaend.evaluate(frames, logs, 0, 123, '全套日常')
             self.assertEqual(result['status'], 'partial_failure' if failed else 'success')
             self.assertEqual(result['failed_applications'], ['task-2'] if failed else [])
+
+    def test_force_stopped_first_task_reports_abort_and_unstarted_tasks(self):
+        frames = [frame('[Logger] MAA Process Start'), event('Starting', 1),
+                  cancelled_event(1, entry='CombatSimulations')]
+        logs = [gui('实例 全套日常: 任务已提交, task_ids: [%s]' % ','.join(map(str, range(1, 18)))),
+                gui('自动执行任务完成，关闭自身')]
+        result = maaend.evaluate(frames, logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertEqual(result['task_statuses'], {'1': 'Cancelled'})
+        self.assertEqual(result['aborted_applications'], ['CombatSimulations'])
+        self.assertEqual(result['failed_applications'], [])
+        self.assertTrue(result['cause_observed'])
+        self.assertIn('CombatSimulations', result['reason'])
+        self.assertIn('被助手中止', result['reason'])
+        self.assertIn('16 个任务没有启动', result['reason'])
+
+    def test_cancelled_task_in_finished_batch_is_partial_failure(self):
+        frames = [frame('[Logger] MAA Process Start'), event('Starting', 1),
+                  cancelled_event(1), event('Starting', 2), event('Succeeded', 2)]
+        logs = [gui('实例 全套日常: 任务已提交, task_ids: [1,2]'),
+                gui('自动执行任务完成，关闭自身')]
+        result = maaend.evaluate(frames, logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'partial_failure')
+        self.assertEqual(result['aborted_applications'], ['task-1'])
+        self.assertEqual(result['failed_applications'], [])
+        self.assertEqual(result['task_statuses'], {'1': 'Cancelled', '2': 'Succeeded'})
+
+    def test_extra_callback_fields_do_not_break_the_judgment(self):
+        details = {'hash': '0123456789abcdef0123456789abcdef', 'uuid': 'fixture-uuid',
+                   'task_id': 1, 'entry': 'task-1'}
+        frames = [frame('[Logger] MAA Process Start'), event('Starting', 1),
+                  frame('[Utils/EventDispatcher.hpp][L65][notify] !!!OnEventNotify!!! [handle=true] '
+                        '[msg=Tasker.Task.Succeeded] [details=' + json.dumps(details) + ']')]
+        logs = [gui('实例 全套日常: 任务已提交, task_ids: [1]'),
+                gui('自动执行任务完成，关闭自身')]
+        result = maaend.evaluate(frames, logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'success')
+        self.assertEqual(result['aborted_applications'], [])
+
+    def test_unconfirmed_reason_names_started_tasks_without_terminal_callbacks(self):
+        frames = [frame('[Logger] MAA Process Start'), event('Starting', 1), event('Starting', 2)]
+        logs = [gui('实例 全套日常: 任务已提交, task_ids: [1,2]'),
+                gui('自动执行任务完成，关闭自身')]
+        result = maaend.evaluate(frames, logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('2 个任务已开始但未收到结束回调', result['reason'])
+
+    def test_unconfirmed_reason_notes_a_missing_quit_marker(self):
+        frames, logs = cycle()
+        result = maaend.evaluate(frames, logs[:-1], 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('未观察到助手退出标记', result['reason'])
 
     def test_missing_terminal_wrong_instance_and_interruption_never_succeed(self):
         frames, logs = cycle()

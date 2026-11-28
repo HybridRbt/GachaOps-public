@@ -43,6 +43,24 @@ class ResultDetailsTests(unittest.TestCase):
                 self.assertIn('可能原因，并非已确认的诊断', text)
                 self.assertIn('清理未确认时，仍需先核对并解除隔离', text)
 
+    def test_observed_task_causes_show_the_reason_without_speculation(self):
+        # issue #30: a completion-unconfirmed round whose cause the callbacks
+        # actually observed carries cause_observed; the UI shows that reason
+        # instead of the canned unknown-cause block. A bare technical token
+        # (no marker) keeps today's behavior.
+        observed = {'id': 'endfield', 'status': 'partial_failure',
+                    'completion': {'status': 'completion_unconfirmed', 'cause_observed': True,
+                                   'reason': '任务 CombatSimulations（编号 1）已结束：被助手中止；'
+                                             '16 个任务没有启动（编号 2、3）'}}
+        text = details_for(observed)['text']
+        self.assertIn('被助手中止', text)
+        self.assertIn('16 个任务没有启动', text)
+        self.assertNotIn('具体原因未确认', text)
+        token = {'id': 'endfield', 'status': 'ownership_or_cleanup_unconfirmed',
+                 'reason': 'game_job_inheritance_unconfirmed',
+                 'completion': {'status': 'completion_unconfirmed'}}
+        self.assertIn('具体原因未确认', details_for(token)['text'])
+
     def test_known_errors_and_success_do_not_offer_speculative_checks(self):
         for result in [
             {'status': 'partial_failure', 'completion': {'failed_applications': ['任务A'],

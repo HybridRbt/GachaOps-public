@@ -174,6 +174,42 @@ def bind_execution(current, directory):
 FRAME = re.compile(r'^\[(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\]\[\w+\]\[Px(?P<pid>\d+)\].*')
 GUI = re.compile(r'^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \w+\s+\[(?:Task|App)\] (?P<message>.*)$')
 EVENT = re.compile(r'\[msg=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details=(\{.*\})\]\s*$')
+# Terminal states in user-facing wording for the unconfirmed-reason text.
+TERMINAL_TEXT = {'Succeeded': '成功', 'Failed': '失败', 'Cancelled': '被助手中止'}
+
+
+def _unconfirmed_reason(submitted, statuses, entries, starts, quit_seen):
+    """Concrete, callback-derived cause for a completion-unconfirmed round.
+
+    Names which submitted tasks finished and how, which never started and
+    which started without a terminal callback. Returns None when nothing
+    was observed beyond the bare submission.
+    """
+    if len(submitted) != 1:
+        return None
+    parts = []
+    for task_id in submitted[0]:
+        if task_id not in statuses:
+            continue
+        state = TERMINAL_TEXT.get(statuses[task_id], statuses[task_id])
+        entry = entries[task_id]
+        if entry == str(task_id):
+            parts.append(f'任务（编号 {task_id}）已结束：{state}')
+        else:
+            parts.append(f'任务 {entry}（编号 {task_id}）已结束：{state}')
+    never_started = [i for i in submitted[0] if i not in statuses and i not in starts]
+    unfinished = [i for i in submitted[0] if i not in statuses and i in starts]
+    if never_started:
+        parts.append(f'{len(never_started)} 个任务没有启动（编号 '
+                     + '、'.join(map(str, never_started)) + '）')
+    if unfinished:
+        parts.append(f'{len(unfinished)} 个任务已开始但未收到结束回调（编号 '
+                     + '、'.join(map(str, unfinished)) + '）')
+    if not parts:
+        return None
+    if not quit_seen:
+        parts.append('未观察到助手退出标记')
+    return '；'.join(parts)
 
 
 def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
@@ -199,7 +235,12 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
             else:
                 if task_id in statuses:
                     raise ValueError('duplicate Maa task terminal callback')
-                statuses[task_id] = callback[1]
+                event_name = callback[1]
+                if event_name == 'Succeeded' and details.get('reason') == 'cancelled':
+                    # The assistant force-stopped this task and its own
+                    # callback says so (issue #30): never count it as success.
+                    event_name = 'Cancelled'
+                statuses[task_id] = event_name
                 entries[task_id] = details.get('entry', str(task_id))
     for line in gui_lines:
         event = GUI.fullmatch(line)
@@ -219,15 +260,26 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
     complete = (initialized and len(submitted) == 1 and set(submitted[0]) == set(statuses)
                 and starts == set(submitted[0]) and quit_seen)
     failed = [entries[i] for i, status in statuses.items() if status == 'Failed']
+    aborted = [entries[i] for i, status in statuses.items() if status == 'Cancelled']
     status = 'completion_unconfirmed'
     if initialized and exit_code is not None and exit_code != 0:
         status = 'failed'
     elif complete and exit_code == 0:
-        status = 'partial_failure' if failed else 'success'
-    return {'status': status, 'exit_code': exit_code, 'writer_verified': initialized,
-            'instance_name': instance, 'submitted_batches': submitted,
-            'task_statuses': {str(k): v for k, v in statuses.items()},
-            'failed_applications': failed, 'native_quit_seen': quit_seen}
+        # A force-stopped task never makes the round a success.
+        status = 'partial_failure' if failed or aborted else 'success'
+    result = {'status': status, 'exit_code': exit_code, 'writer_verified': initialized,
+              'instance_name': instance, 'submitted_batches': submitted,
+              'task_statuses': {str(k): v for k, v in statuses.items()},
+              'failed_applications': failed, 'aborted_applications': aborted,
+              'native_quit_seen': quit_seen}
+    if status == 'completion_unconfirmed':
+        reason = _unconfirmed_reason(submitted, statuses, entries, starts, quit_seen)
+        if reason:
+            # The cause was observed in the callbacks themselves, so the UI
+            # may show this text instead of the canned unknown-cause block.
+            result['reason'] = reason
+            result['cause_observed'] = True
+    return result
 
 
 def observe(cursor, exit_code, root_pid, owned):
