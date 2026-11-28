@@ -1,4 +1,4 @@
-"""Machine-wide single window guard: acquisition, activation, handoff wait.
+"""Machine-wide single window guard: acquisition, refusal notice, handoff wait.
 
 Process-level tests use a real uniquely-named guard held by a helper child
 process (lock holding only, no windows), so same-thread mutex reentrancy
@@ -109,144 +109,6 @@ def handoff_document():
 
 
 class WindowGuardTests(unittest.TestCase):
-    def test_window_match_requires_own_image_and_gachaops_title(self):
-        from gachaops import window_guard
-        # Platform-native absolute paths: the caller passes the full image
-        # path enumeration reports, and only the file name has to equal
-        # ours, from any install location.
-        image = os.path.join(os.sep, 'Apps', 'GachaOps', 'GachaOps.exe')
-        own = os.path.basename(image)
-        elsewhere = os.path.join(os.sep, 'Elsewhere', 'GachaOps', 'GachaOps.exe')
-        match = window_guard.window_matches
-        self.assertTrue(match(image, 'GachaOps — 助手编排', own))
-        self.assertTrue(match(elsewhere, 'GachaOps 无法打开', own))
-        # Frozen builds match on the image alone: the startup-gate dialogs
-        # (「继续迁移」「无法准备迁移」…) do not start with GachaOps and are
-        # exactly the windows a second launch must be able to front.
-        self.assertTrue(match(image, '继续迁移 / 继续导入', own, frozen=True))
-        self.assertTrue(match(image, '任意标题', own, frozen=True))
-        # Source runs keep the title condition: python.exe is shared, and
-        # the app's own popups carry other titles.
-        self.assertFalse(match(os.path.join(os.sep, 'Tools', 'python.exe'),
-                               'GachaOps — 助手编排', own))
-        self.assertFalse(match(image, '查看原因', own))
-        self.assertFalse(match(image, '继续迁移 / 继续导入', own))
-        self.assertFalse(match(image, '', own))
-        self.assertFalse(match(image, 'some other tool', own))
-        # An image whose file name differs is refused, frozen or not.
-        self.assertFalse(match(os.path.join(os.sep, 'Tools', 'gachaops2.exe'),
-                               '任意标题', own, frozen=True))
-
-    @unittest.skipUnless(os.name == 'nt',
-                         'normcase folds file-name case on Windows only')
-    def test_window_match_folds_case_on_windows(self):
-        from gachaops import window_guard
-        match = window_guard.window_matches
-        # os.path.normcase lowercases on Windows, so the enumeration's
-        # differently-cased name of the same image still matches ours.
-        self.assertTrue(match(r'D:\Elsewhere\GachaOps\GACHAOPS.EXE',
-                              'GachaOps 无法打开', 'gachaops.exe'))
-        self.assertFalse(match(r'C:\Tools\GACHAOPS2.EXE', '任意标题',
-                               'gachaops.exe', frozen=True))
-
-    def test_find_own_window_matches_by_real_enumeration(self):
-        # Real enumeration against two zero-size offscreen top-level windows
-        # created in this process (predefined STATIC class, WS_POPUP visible,
-        # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW so a run inside a foreground-
-        # privileged terminal never steals focus briefly, parked at
-        # -32000,-32000): nothing is visible on the user's desktop and both
-        # are destroyed before the test returns.
-        if os.name != 'nt':
-            self.skipTest('Windows window enumeration')
-        api = ctypes.WinDLL('user32', use_last_error=True)
-        api.CreateWindowExW.argtypes = [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD,
-                                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                                        ctypes.c_int, w.HWND, w.HANDLE, w.HINSTANCE,
-                                        w.LPVOID]
-        api.CreateWindowExW.restype = w.HWND
-        api.DestroyWindow.argtypes = [w.HWND]
-        api.DestroyWindow.restype = w.BOOL
-        noactivate_tool = 0x08000080  # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
-        popup_visible = 0x90000000  # WS_POPUP | WS_VISIBLE
-        gachaops_hwnd = api.CreateWindowExW(
-            noactivate_tool, 'STATIC', 'GachaOps — 助手编排 (window find probe)',
-            popup_visible, -32000, -32000, 0, 0, None, None, None, None)
-        # Created later, so it sits on top of the z-order; the candidate
-        # list must preserve that order (topmost first).
-        topmost_hwnd = api.CreateWindowExW(
-            noactivate_tool, 'STATIC', 'GachaOps — 助手编排 (window find probe 2)',
-            popup_visible, -32000, -32000, 0, 0, None, None, None, None)
-        other_hwnd = api.CreateWindowExW(
-            noactivate_tool, 'STATIC', 'some other tool',
-            popup_visible, -32000, -32000, 0, 0, None, None, None, None)
-        self.assertTrue(gachaops_hwnd and topmost_hwnd and other_hwnd)
-        try:
-            from gachaops import window_guard
-            found = window_guard._find_own_window()
-            self.assertEqual(found, [int(topmost_hwnd), int(gachaops_hwnd)])
-            self.assertNotIn(int(other_hwnd), found)
-        finally:
-            api.DestroyWindow(gachaops_hwnd)
-            api.DestroyWindow(topmost_hwnd)
-            api.DestroyWindow(other_hwnd)
-
-    def test_frozen_enumeration_includes_gate_dialogs_and_skips_untitled(self):
-        # Frozen builds must find windows whose title does not start with
-        # GachaOps — the startup-gate dialogs are the only visible windows
-        # while the main window is still hidden — but an untitled popup is
-        # never a candidate: topmost in the z-order it would fail the
-        # foreground check and hide the frontable window behind it.
-        if os.name != 'nt':
-            self.skipTest('Windows window enumeration')
-        api = ctypes.WinDLL('user32', use_last_error=True)
-        api.CreateWindowExW.argtypes = [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD,
-                                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                                        ctypes.c_int, w.HWND, w.HANDLE, w.HINSTANCE,
-                                        w.LPVOID]
-        api.CreateWindowExW.restype = w.HWND
-        api.DestroyWindow.argtypes = [w.HWND]
-        api.DestroyWindow.restype = w.BOOL
-        noactivate_tool = 0x08000080  # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
-        popup_visible = 0x90000000  # WS_POPUP | WS_VISIBLE
-        gate_hwnd = api.CreateWindowExW(
-            noactivate_tool, 'STATIC', '继续迁移 / 继续导入',
-            popup_visible, -32000, -32000, 0, 0, None, None, None, None)
-        untitled_hwnd = api.CreateWindowExW(
-            noactivate_tool, 'STATIC', '',
-            popup_visible, -32000, -32000, 0, 0, None, None, None, None)
-        self.assertTrue(gate_hwnd and untitled_hwnd)
-        try:
-            from gachaops import window_guard
-            with patch.object(sys, 'frozen', True, create=True):
-                found = window_guard._find_own_window()
-            self.assertIn(int(gate_hwnd), found)
-            self.assertNotIn(int(untitled_hwnd), found)
-        finally:
-            api.DestroyWindow(gate_hwnd)
-            api.DestroyWindow(untitled_hwnd)
-
-    def test_activation_wait_is_bounded_on_the_handoff_scale(self):
-        from gachaops import window_guard
-
-        class SilentApi:
-            def IsIconic(self, hwnd): return False
-            def ShowWindow(self, hwnd, command): pass
-            def SetForegroundWindow(self, hwnd): pass
-            def GetForegroundWindow(self): return 0
-            def GetAncestor(self, hwnd, flag): return hwnd
-
-        sleeps = []
-        with patch.object(window_guard, '_find_own_window', return_value=[]), \
-             patch.object(window_guard.time, 'sleep',
-                          side_effect=lambda seconds: sleeps.append(seconds)):
-            self.assertFalse(window_guard.activate_existing_window(api=SilentApi()))
-        expected = window_guard.ACTIVATION_ATTEMPTS * window_guard.ACTIVATION_INTERVAL_SECONDS
-        self.assertAlmostEqual(sum(sleeps), expected, places=6)
-        self.assertEqual(len(sleeps), window_guard.ACTIVATION_ATTEMPTS)
-        # The activation wait stays on the same scale as the handoff wait:
-        # quick double-clicks must not turn into the "already running"
-        # message before the first window has even appeared.
-        self.assertAlmostEqual(expected, window_guard.HANDOFF_WAIT_SECONDS, delta=0.01)
 
     def test_window_guard_abandoned_ownership_is_taken_over(self):
         from gachaops import window_guard
@@ -287,105 +149,6 @@ class WindowGuardTests(unittest.TestCase):
         if os.name == 'nt':
             self.assertEqual(again.wait_result, 0)
         again.release()
-
-    def test_bring_to_front_restores_and_reports_real_foreground(self):
-        from gachaops import window_guard
-        hwnd = 4321
-
-        class FakeApi:
-            def __init__(self, iconic, foreground, roots=None):
-                self.iconic = iconic
-                self.foreground = foreground
-                self.roots = roots or {}
-                self.calls = []
-
-            def IsIconic(self, hwnd):
-                self.calls.append('IsIconic')
-                return self.iconic
-
-            def ShowWindow(self, hwnd, command):
-                self.calls.append(('ShowWindow', command))
-                return True
-
-            def SetForegroundWindow(self, hwnd):
-                self.calls.append('SetForegroundWindow')
-                return True
-
-            def GetForegroundWindow(self):
-                self.calls.append('GetForegroundWindow')
-                return self.foreground
-
-            def GetAncestor(self, hwnd, flag):
-                self.calls.append(('GetAncestor', hwnd, flag))
-                # Unmapped windows are unowned top-levels: their own root.
-                return self.roots.get(hwnd, hwnd)
-
-        # Minimized: restored with SW_RESTORE (9), then set foreground, and
-        # the real foreground read confirms the switch.
-        restored = FakeApi(iconic=True, foreground=hwnd)
-        self.assertTrue(window_guard._bring_to_front(restored, hwnd))
-        self.assertIn(('ShowWindow', 9), restored.calls)
-        self.assertIn('SetForegroundWindow', restored.calls)
-        # Already on screen: foregrounded without a restore call.
-        onscreen = FakeApi(iconic=False, foreground=hwnd)
-        self.assertTrue(window_guard._bring_to_front(onscreen, hwnd))
-        self.assertNotIn(('ShowWindow', 9), onscreen.calls)
-        # The switch was denied — another window holds the foreground — so
-        # the result reads False and the caller points at the taskbar.
-        denied = FakeApi(iconic=False, foreground=9999)
-        self.assertFalse(window_guard._bring_to_front(denied, hwnd))
-        # SetForegroundWindow on a disabled owner activates its modal
-        # dialog instead: the foreground hwnd differs from the target but
-        # shares its root owner, which still counts as switched.
-        dialog = 555
-        modal = FakeApi(iconic=False, foreground=dialog,
-                        roots={dialog: hwnd, hwnd: hwnd})
-        self.assertTrue(window_guard._bring_to_front(modal, hwnd))
-
-    def test_activation_tries_candidates_in_z_order_until_one_fronts(self):
-        from gachaops import window_guard
-
-        class FakeApi:
-            def __init__(self, foreground, roots):
-                self.foreground = foreground
-                self.roots = roots
-                self.fronted = []
-
-            def IsIconic(self, hwnd):
-                return False
-
-            def ShowWindow(self, hwnd, command):
-                pass
-
-            def SetForegroundWindow(self, hwnd):
-                self.fronted.append(hwnd)
-                return True
-
-            def GetForegroundWindow(self):
-                return self.foreground
-
-            def GetAncestor(self, hwnd, flag):
-                return self.roots.get(hwnd, hwnd)
-
-        # Z-order topmost-first: the topmost candidate fronts
-        # unsuccessfully while the window behind it is frontable, so both
-        # are tried in order and the second one decides the result.
-        api = FakeApi(333, {333: 222, 111: 111, 222: 222})
-        with patch.object(window_guard, '_find_own_window',
-                          return_value=[111, 222]), \
-             patch.object(window_guard.time, 'sleep', lambda seconds: None):
-            self.assertTrue(window_guard.activate_existing_window(
-                attempts=1, api=api))
-        self.assertEqual(api.fronted, [111, 222])
-        # Every candidate refusing the foreground reads as failure — the
-        # caller then tells the user to switch manually.
-        api = FakeApi(444, {444: 444, 111: 111, 222: 222})
-        with patch.object(window_guard, '_find_own_window',
-                          return_value=[111, 222]), \
-             patch.object(window_guard.time, 'sleep', lambda seconds: None):
-            self.assertFalse(window_guard.activate_existing_window(
-                attempts=1, api=api))
-        self.assertEqual(api.fronted, [111, 222])
 
     def test_acquire_with_empty_mutex_handle_never_waits(self):
         # CreateMutexW can fail; the guard must report not-acquired without
@@ -551,6 +314,20 @@ class WindowGuardTests(unittest.TestCase):
                 self.assertFalse(guard.acquire())
                 self.assertIsNone(guard.stream)
 
+    def test_no_window_activation_surface_remains(self):
+        # Maintainer decision (issue #32): a second launch never restores,
+        # fronts or flashes the running window — fronting it could steal
+        # the foreground from the game mid-task. The whole activation
+        # surface stays deleted; re-adding any of it must fail here first.
+        from gachaops import window_guard
+        for gone in ('activate_existing_window', '_bring_to_front',
+                     '_find_own_window', 'window_matches', 'own_image_name',
+                     'flash_taskbar_icon', '_user32_activation_api',
+                     'FLASHWINFO', 'FLASHW_TRAY', 'FLASHW_TIMERNOFG',
+                     'ACTIVATION_ATTEMPTS', 'ACTIVATION_INTERVAL_SECONDS',
+                     'ACTIVATION_TITLE_PREFIX'):
+            self.assertFalse(hasattr(window_guard, gone), gone)
+
 
 @unittest.skipUnless(importlib.util.find_spec('PySide6'),
                      'optional desktop dependencies unavailable')
@@ -584,7 +361,12 @@ class DesktopLaunchTests(unittest.TestCase):
             self.enterContext(patch.object(QMessageBox, name, side_effect=recorder))
         return boxes
 
-    def test_second_launch_activates_existing_window_and_writes_nothing(self):
+    def test_second_launch_informs_and_exits_without_touching_data_or_windows(self):
+        # Maintainer decision (issue #32): when the guard is unavailable the
+        # relaunch does exactly one thing — a notice box, exit code 0. It
+        # never restores, fronts or flashes the running window (fronting it
+        # could steal the foreground from the game mid-task), never waits
+        # through an activation retry budget, and reads or writes no data.
         from gachaops import desktop, window_guard
         from PySide6.QtWidgets import QApplication
         self.addCleanup(self._qt)
@@ -594,51 +376,24 @@ class DesktopLaunchTests(unittest.TestCase):
             child, held = hold_in_child(name, '30')
             self.assertEqual(held, 'HELD')
             self.addCleanup(stop_child, child)
-            activations = []
             boxes = self._mute_boxes()
             started = time.monotonic()
             with patch.object(window_guard, 'GUARD_NAME', name), \
-                 patch.object(window_guard, 'activate_existing_window',
-                              side_effect=lambda *a, **k: activations.append(1) or True), \
-                 patch.object(desktop, 'workspace_root', return_value=root), \
+                 patch.object(desktop, 'workspace_root', return_value=root) as workspace, \
                  patch.object(desktop, 'elevation_report', return_value={'elevated': True}), \
                  patch.object(QApplication, 'exec', return_value=0), \
                  patch('sys.argv', ['desktop-test']):
                 self.assertEqual(desktop.main(), 0)
-            # With activation succeeding immediately there is no wait: the
-            # launch must not sit through the whole budget first.
+            # No activation wait: the refusal is immediate.
             self.assertLess(time.monotonic() - started, 2.0)
-            self.assertEqual(len(activations), 1)
-            self.assertEqual(boxes, [])
-            # No window, no gate, no data: the refused launch touches nothing.
-            self.assertEqual(list(root.iterdir()), [])
-
-    def test_second_launch_without_visible_window_reports_and_exits(self):
-        from gachaops import desktop, window_guard
-        from PySide6.QtWidgets import QApplication
-        self.addCleanup(self._qt)
-        name = unique_name()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            child, held = hold_in_child(name, '30')
-            self.assertEqual(held, 'HELD')
-            self.addCleanup(stop_child, child)
-            boxes = self._mute_boxes()
-            with patch.object(window_guard, 'GUARD_NAME', name), \
-                 patch.object(window_guard, 'activate_existing_window',
-                              return_value=False), \
-                 patch.object(desktop, 'workspace_root', return_value=root), \
-                 patch.object(desktop, 'elevation_report', return_value={'elevated': True}), \
-                 patch.object(QApplication, 'exec', return_value=0), \
-                 patch('sys.argv', ['desktop-test']):
-                self.assertEqual(desktop.main(), 0)
+            # Exactly one box, with the agreed wording.
             self.assertEqual(len(boxes), 1)
-            self.assertIn('GachaOps', boxes[0][1])
-            # One sentence that fits both "not found" and "found but not
-            # switched": switch from the taskbar, single-window rule.
-            self.assertIn('任务栏切换过去', boxes[0][2])
-            self.assertIn('另一个登录会话', boxes[0][2])
-            self.assertIn('同时只允许一个', boxes[0][2])
+            self.assertEqual(boxes[0][1], 'GachaOps 已在运行')
+            self.assertEqual(boxes[0][2],
+                             '本机已有一个 GachaOps 窗口在运行，所以不再启动。'
+                             '请从任务栏切换到它；同一台机器同时只允许一个 GachaOps 窗口。')
+            # No window, no gate, no data: the refused launch touched nothing.
+            workspace.assert_not_called()
             self.assertEqual(list(root.iterdir()), [])
 
     def test_handoff_launch_waits_for_guard_release_then_continues(self):
@@ -787,10 +542,7 @@ class DesktopLaunchTests(unittest.TestCase):
             self.assertEqual(held, 'HELD')
             self.addCleanup(stop_child, child)
             boxes = self._mute_boxes()
-            activations = []
             with patch.object(window_guard, 'GUARD_NAME', name), \
-                 patch.object(window_guard, 'activate_existing_window',
-                              side_effect=lambda *a, **k: activations.append(1) or True), \
                  patch.object(desktop, 'workspace_root', return_value=root), \
                  patch.object(desktop, 'elevation_report', return_value={'elevated': True}), \
                  patch.object(QApplication, 'exec', return_value=0), \
@@ -800,7 +552,6 @@ class DesktopLaunchTests(unittest.TestCase):
             # The window was constructed despite the held guard: smoke mode
             # neither consults the guard nor reports busy.
             self.assertTrue((root / 'config').is_dir())
-            self.assertEqual(activations, [])
             self.assertEqual(boxes, [])
 
     def test_preview_factory_launch_does_not_take_the_window_guard(self):
@@ -854,7 +605,6 @@ class DesktopLaunchTests(unittest.TestCase):
             # recovery timer on the constructed window.
             self.assertTrue((root / 'config').is_dir())
             child.wait(timeout=10)
-
 
 if __name__ == '__main__':
     unittest.main()
