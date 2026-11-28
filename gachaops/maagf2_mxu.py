@@ -554,6 +554,11 @@ def _read_events(cursor, root_pid, agents, root_created):
                 raise ValueError('MXU log tail is incomplete')
             content = content[:boundary]
             native = path.name.startswith('maafw')
+            # A rotation boundary is the physical head of a file that did
+            # not exist (or was empty) when the cursor was bound — a new
+            # or replaced log. A grown tail of an existing file is
+            # ordinary continuation and never opens a boundary.
+            fresh_file = not old or old[0] == 0
             first_native_line = True
             for line in content.decode('utf-8', errors='strict').splitlines():
                 event = (maaend.FRAME if native else maaend.GUI).fullmatch(line)
@@ -583,10 +588,11 @@ def _read_events(cursor, root_pid, agents, root_created):
                     if not event['message'].startswith(f'实例 {cursor.instance}: 任务已提交, task_ids: '):
                         raise ValueError('MXU submitted a different native instance')
                 if native:
-                    # The head of each native file is a rotation boundary: the
-                    # init marker legitimately reappears there and only there.
+                    # The init marker legitimately reappears at the head of
+                    # a fresh native file — a rotation — and only there.
                     if first_native_line:
-                        file_starts.add(len(frames))
+                        if fresh_file:
+                            file_starts.add(len(frames))
                         first_native_line = False
                     frames.append(line)
                 else:

@@ -178,52 +178,64 @@ FRAME = re.compile(r'^\[(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\]\[
 # a batch (the GUI's own [MAA] duplicates spell their field differently
 # and must stay inert).
 GUI = re.compile(r'^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \w+\s+\[(?P<tag>Task|App|MAA)\] (?P<message>.*)$')
+# The tasker event marker, recognized first: whichever logging site wrote
+# the row, a row that carries it is a callback row. The same events
+# surface several times per run on real machines (issue #31) — the
+# framework dispatcher logs them at INF in the [msg=…] [details=…] form
+# and each in-process agent client logs them at TRC in the [message=…]
+# [details_json=…] form. Whatever decorations follow the details on a
+# row are not part of this contract.
+EVENT_MARKER = re.compile(r'\[(?:msg|message)=Tasker\.Task\.(Starting|Succeeded|Failed)\]')
+EVENT_DISPATCHER = re.compile(r'\[msg=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details=(.*)\]\s*$')
+EVENT_SINK = re.compile(r'\[message=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details_json=(.*?)\]')
+# The braced dispatcher form only. maagf2's older judgment reads it
+# directly and keeps its own skip-vs-block semantics; task_event above is
+# the strict recognizer the MaaEnd/MXU judgments use.
 EVENT = re.compile(r'\[msg=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details=(\{.*\})\]\s*$')
-# The same tasker events surface twice per run on real machines (issue
-# #31): the framework dispatcher logs them at INF in the [msg=…]
-# [details=…] form and the agent client sink logs them at TRC in the
-# [message=…] [details_json=…] form. Whatever decorations follow the
-# details on a row are not part of this contract.
-EVENT_SINK = re.compile(r'\[message=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details_json=(\{.*\})\]')
 
 
 def task_event(line):
     """(event, details, form) from either tasker callback row, else None.
 
-    A row that matches a callback form but whose details cannot be read —
-    broken JSON, or JSON that is not an object — is corruption of critical
-    evidence, never "not a callback": raise so the round reads as
-    unconfirmed with that reason instead of silently skipping the row.
+    The event marker is recognized first; a row that carries it but whose
+    details cannot be read — no details envelope at all, a payload that
+    is not JSON, or JSON that is not an object (an empty list, a null) —
+    is corruption of critical evidence, never "not a callback": raise so
+    the round reads as unconfirmed with that reason instead of silently
+    skipping the row. Only a row without the marker is not a callback.
     """
-    match = EVENT.search(line)
-    form = 'dispatcher'
+    if EVENT_MARKER.search(line) is None:
+        return None
+    match = EVENT_DISPATCHER.search(line)
     if match is None:
         match = EVENT_SINK.search(line)
-        form = 'agent_sink'
     if match is None:
-        return None
+        raise ValueError('unreadable Maa task callback details')
     try:
         details = json.loads(match[2])
     except ValueError:
         raise ValueError('unreadable Maa task callback details')
     if not isinstance(details, dict):
         raise ValueError('unreadable Maa task callback details')
-    return match[1], details, form
+    return match[1], details, 'dispatcher' if 'msg=' in match[0] else 'agent_sink'
 
 
 def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance, file_starts=()):
     """Judge one run from its native rows.
 
-    file_starts carries the frame_lines indexes where a new native log
-    file begins (rotation boundaries). The root rewrites its init marker
-    at the head of every rotated file, so a second marker is a rotation
-    only there; any other second marker — whatever its timestamp says,
-    and clock rollback can make stale rows carry later ones — stays an
+    file_starts carries the frame_lines indexes where a fresh native log
+    file (one that did not exist, or was empty, when the run's cursor was
+    bound) begins: physical rotation boundaries. The root rewrites its
+    init marker at the head of every rotated file, so a second marker is
+    a rotation only there; any other second marker — mid-file, in the
+    grown tail of an existing file, whatever its timestamp says, and
+    clock rollback can make stale rows carry later ones — stays an
     ambiguous re-initialization.
     """
     initialized = False
     marker_seen = False
     submitted, statuses, entries, starts = [], {}, {}, set()
+    hash_reference = {}
     quit_seen = False
     for index, line in enumerate(frame_lines):
         event = FRAME.fullmatch(line)
@@ -251,18 +263,27 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance, file_starts=
                     # The same terminal event is logged through several
                     # sites in one process — on the real machine once by
                     # the dispatcher and once per in-process agent client,
-                    # so the agent sink form legitimately appears twice —
-                    # and the copies are not byte-equal: the entry spelling
-                    # and the per-callback uuid differ between sites. Every
-                    # copy still names the same task, and the hash (the
-                    # task identity the framework stamps) matched on all
-                    # observed copies: a hash contradiction is the only
-                    # identity disagreement that reads as one.
-                    for key in ('hash',):
-                        if key in seen[2] and key in details and seen[2][key] != details[key]:
+                    # so the agent sink form legitimately appears twice.
+                    # All copies the root writer produced were field-equal
+                    # in the observed round (verified per writer pid; rows
+                    # written by the separate agent processes may differ
+                    # and never reach this judgment). The hash — the task
+                    # identity the framework stamps — is the field this
+                    # judgment keys on: the first copy that carries it
+                    # becomes the reference, and every later copy of the
+                    # same event compares against that reference, wherever
+                    # hash-less copies sit. A different event name for the
+                    # same task blocks in any form.
+                    if 'hash' in details:
+                        reference = hash_reference.get(task_id)
+                        if reference is None:
+                            hash_reference[task_id] = details['hash']
+                        elif details['hash'] != reference:
                             raise ValueError('Maa task terminal callbacks disagree about the task')
                     continue
                 statuses[task_id] = (event_name, form, details)
+                if 'hash' in details:
+                    hash_reference[task_id] = details['hash']
                 entries[task_id] = details.get('entry', str(task_id))
     for line in gui_lines:
         event = GUI.fullmatch(line)
@@ -322,6 +343,11 @@ def observe(cursor, exit_code, root_pid, owned):
             # file still must prove this run's timestamp and exact root writer.
             content = content[:content.rfind(b'\n') + 1]
             native = path.name.startswith('maafw')
+            # A rotation boundary is the physical head of a file that did
+            # not exist (or was empty) when the cursor was bound — a new
+            # or replaced log. A grown tail of an existing file is
+            # ordinary continuation and never opens a boundary.
+            fresh_file = not old or old[0] == 0
             first_native_line = True
             for line in content.decode('utf-8', errors='strict').splitlines():
                 event = FRAME.fullmatch(line) if native else GUI.fullmatch(line)
@@ -345,10 +371,11 @@ def observe(cursor, exit_code, root_pid, owned):
                     auxiliary_writers[writer['pid']] = writer
                     continue
                 if native:
-                    # The head of each native file is a rotation boundary: the
-                    # init marker legitimately reappears there and only there.
+                    # The init marker legitimately reappears at the head of
+                    # a fresh native file — a rotation — and only there.
                     if first_native_line:
-                        file_starts.add(len(frames))
+                        if fresh_file:
+                            file_starts.add(len(frames))
                         first_native_line = False
                     frames.append(line)
                 else:

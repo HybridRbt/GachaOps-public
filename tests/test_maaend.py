@@ -176,10 +176,19 @@ class MaaEndCallbackFormTests(unittest.TestCase):
                 with self.subTest(raw=raw, form='sink' if 'details_json' in row else 'dispatcher'):
                     with self.assertRaisesRegex(ValueError, 'unreadable'):
                         maaend.task_event(row)
+        # A row that carries the event marker but no readable details
+        # envelope is a callback row gone bad, never "not a callback": an
+        # empty list, an explicit null, missing braces or no details at
+        # all each raise.
         for row in ('[2026-11-28 12:00:00.000][INF][Px123][Tx1][msg=Tasker.Task.Succeeded] [details=[]]',
-                    '[2026-11-28 12:00:00.000][INF][Px123][Tx1] unrelated row'):
-            with self.subTest(not_a_callback=row[-30:]):
-                self.assertIsNone(maaend.task_event(row))
+                    '[2026-11-28 12:00:00.000][TRC][Px123][Tx1][sink] [message=Tasker.Task.Succeeded] [details_json=null]',
+                    '[2026-11-28 12:00:00.000][INF][Px123][Tx1][msg=Tasker.Task.Succeeded] [details=task one]',
+                    '[2026-11-28 12:00:00.000][INF][Px123][Tx1][msg=Tasker.Task.Succeeded]'):
+            with self.subTest(marker_broken=row[59:]):
+                with self.assertRaisesRegex(ValueError, 'unreadable'):
+                    maaend.task_event(row)
+        # Without the event marker a row is simply not a callback.
+        self.assertIsNone(maaend.task_event('[2026-11-28 12:00:00.000][INF][Px123][Tx1] unrelated row'))
 
     def test_unreadable_details_block_the_round(self):
         frames = [frame('[Logger] MAA Process Start'), event('Starting', 1),
@@ -232,6 +241,39 @@ class MaaEndCallbackFormTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'duplicate'):
                     maaend.evaluate(frames, logs, 0, 123, '全套日常')
 
+    def test_hash_reference_accumulates_and_compares_every_copy(self):
+        # The first copy that carries a hash becomes the reference, and
+        # every later copy of the same event compares against it — even
+        # when hash-less copies sit between them, first, middle or last.
+        base = [frame('[Logger] MAA Process Start'), event('Starting', 1)]
+        logs = [gui_tagged('Task', '实例 全套日常: 任务已提交, task_ids: [1]'),
+                gui('自动执行任务完成，关闭自身')]
+
+        def dispatcher_terminal(extra):
+            payload = dict({'task_id': 1, 'entry': 'task-1'}, **extra)
+            return frame('[Utils/EventDispatcher.hpp][L65][notify] !!!OnEventNotify!!! [handle=true] '
+                         f'[msg=Tasker.Task.Succeeded] [details=' + json.dumps(payload) + ']')
+
+        without_hash = event('Succeeded', 1)
+        hash_a_sink = sink_event('Succeeded', 1, extra={'hash': 'a' * 16})
+        hash_a_dispatcher = dispatcher_terminal({'hash': 'a' * 16})
+        hash_b_sink = sink_event('Succeeded', 1, extra={'hash': 'b' * 16})
+        for name, terminals in {
+            'missing first': [without_hash, hash_a_sink, hash_a_dispatcher],
+            'missing middle': [hash_a_dispatcher, without_hash, hash_a_sink],
+            'missing last': [hash_a_dispatcher, hash_a_sink, without_hash],
+        }.items():
+            with self.subTest(position=name):
+                result = maaend.evaluate(base + terminals, logs, 0, 123, '全套日常')
+                self.assertEqual(result['status'], 'success')
+        for name, terminals in {
+            'missing first': [without_hash, hash_a_sink, hash_b_sink],
+            'missing middle': [hash_a_dispatcher, without_hash, hash_b_sink],
+        }.items():
+            with self.subTest(contradiction=name):
+                with self.assertRaisesRegex(ValueError, 'disagree'):
+                    maaend.evaluate(base + terminals, logs, 0, 123, '全套日常')
+
     def test_cross_form_disagreement_about_the_task_blocks(self):
         base = [frame('[Logger] MAA Process Start'), event('Starting', 1)]
         logs = [gui_tagged('Task', '实例 全套日常: 任务已提交, task_ids: [1]'),
@@ -248,11 +290,11 @@ class MaaEndCallbackFormTests(unittest.TestCase):
             maaend.evaluate(base + [dispatcher_terminal({'hash': 'b' * 16}),
                                     sink_event('Succeeded', 1, extra={'hash': 'a' * 16})],
                             logs, 0, 123, '全套日常')
-        # The entry spelling and the per-callback uuid legitimately differ
-        # between the two logging sites on a real machine (observed on the
-        # real force-stop round, where every other field matched): they are
-        # not a disagreement. Identity fields present on only one side are
-        # not a disagreement either.
+        # The judgment deliberately keys identity on the hash alone: all
+        # root-writer copies of one event were field-equal in the observed
+        # round, but entry and uuid are not compared (and reason is left
+        # for the merged #30 cancellation logic to judge). Fields present
+        # on only one side are not a disagreement either.
         result = maaend.evaluate(base + [event('Succeeded', 1),
                                          sink_event('Succeeded', 1, entry='other-entry',
                                                     extra={'uuid': 'different'})],
@@ -325,3 +367,91 @@ class MaaEndInitMarkerTests(unittest.TestCase):
         frames = frames + [frame('[Logger] MAA Process Start', 456)]
         with self.assertRaisesRegex(ValueError, 'not owned'):
             maaend.evaluate(frames, logs, 0, 123, '全套日常')
+
+
+class MaaEndPhysicalRotationTests(unittest.TestCase):
+    """Rotation boundaries are physical file heads, not append positions:
+    only a file that did not exist (or was empty) when the cursor was
+    bound opens a rotation boundary at its head. A grown tail of an
+    existing file is ordinary continuation, and a marker there stays an
+    ambiguous re-initialization."""
+
+    def test_grown_tail_of_an_existing_file_is_not_a_rotation_boundary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            debug = root / 'debug'; debug.mkdir()
+            native = debug / 'maafw.log'
+            # The file already exists with content at bind time, so the
+            # run's rows land in a grown tail — not a fresh file.
+            native.write_text('old session\n', encoding='utf-8')
+            (root / 'run').mkdir()
+            _, cursor = maaend.bind_execution({'cwd': str(root), 'instance_name': '全套日常'},
+                                              root / 'run')
+            frames, logs = cycle()
+            (debug / '2026-10-01-1.log').write_text('\n'.join(logs) + '\n', encoding='utf-8')
+            with native.open('a', encoding='utf-8') as stream:
+                stream.write('\n'.join(frames) + '\n')
+                later = (datetime.now() + timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+                stream.write(f'[{later}][DBG][Px123][Tx1][Logger] MAA Process Start\n')
+            result = maaend.observe(cursor, 0, 123, [{'pid': 123, 'in_owned_job': True}])
+            self.assertEqual(result['status'], 'completion_unconfirmed')
+            self.assertIn('ambiguous', result.get('reason', ''))
+
+    def test_marker_at_the_head_of_a_grown_tail_is_not_rotation_either(self):
+        # The tail's first line being a marker must not read as a file
+        # head: an existing file that grows is continuation. The second
+        # marker sits exactly at the head of the appended segment.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            debug = root / 'debug'; debug.mkdir()
+            existing = debug / 'maafw.log'
+            existing.write_text('old session\n', encoding='utf-8')
+            (root / 'run').mkdir()
+            _, cursor = maaend.bind_execution({'cwd': str(root), 'instance_name': '全套日常'},
+                                              root / 'run')
+            frames, logs = cycle()
+            # A fresh rotated file first (legitimate marker at its head)…
+            (debug / 'maafw.bak.fixture.log').write_text('\n'.join(frames[:3]) + '\n', encoding='utf-8')
+            # …and the existing file's tail begins with another marker.
+            with existing.open('a', encoding='utf-8') as stream:
+                later = (datetime.now() + timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+                stream.write(f'[{later}][DBG][Px123][Tx1][Logger] MAA Process Start\n')
+                stream.write('\n'.join(frames[3:]) + '\n')
+            (debug / '2026-10-01-1.log').write_text('\n'.join(logs) + '\n', encoding='utf-8')
+            result = maaend.observe(cursor, 0, 123, [{'pid': 123, 'in_owned_job': True}])
+            self.assertEqual(result['status'], 'completion_unconfirmed')
+            self.assertIn('ambiguous', result.get('reason', ''))
+
+    def test_observe_hands_the_rotation_boundaries_to_evaluate(self):
+        # The observer must forward the physical boundaries; deleting the
+        # pass-through once survived the whole suite.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            debug = root / 'debug'; debug.mkdir()
+            (root / 'run').mkdir()
+            _, cursor = maaend.bind_execution({'cwd': str(root), 'instance_name': '全套日常'},
+                                              root / 'run')
+            # Both native files are new since the bind: each opens a
+            # physical boundary at its head, and the fresh marker in the
+            # second file is a rotation.
+            frames, logs = cycle()
+            (debug / 'maafw.bak.fixture.log').write_text('\n'.join(frames) + '\n', encoding='utf-8')
+            later = (datetime.now() + timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+            fresh = [f'[{later}][DBG][Px123][Tx1][Logger] MAA Process Start',
+                     event('Starting', 3), event('Succeeded', 3)]
+            (debug / 'maafw.log').write_text('\n'.join(fresh) + '\n', encoding='utf-8')
+            (debug / '2026-10-01-1.log').write_text(
+                '\n'.join(l.replace('task_ids: [1,2]', 'task_ids: [1,2,3]') for l in logs) + '\n',
+                encoding='utf-8')
+            captured = {}
+            real_evaluate = maaend.evaluate
+
+            def spy(frame_lines, gui_lines, exit_code, root_pid, instance, file_starts=()):
+                captured['file_starts'] = set(file_starts)
+                return real_evaluate(frame_lines, gui_lines, exit_code, root_pid, instance,
+                                     file_starts)
+
+            with patch.object(maaend, 'evaluate', spy):
+                result = maaend.observe(cursor, 0, 123, [{'pid': 123, 'in_owned_job': True}])
+            self.assertEqual(result['status'], 'success')
+            self.assertEqual(captured['file_starts'], {0, len(frames)})

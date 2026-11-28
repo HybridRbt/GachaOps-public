@@ -826,9 +826,10 @@ class MxuCompletionTests(unittest.TestCase):
         self.assertIn('unreadable', result.get('reason', ''))
 
     def test_terminal_event_recorded_in_both_log_forms_counts_once(self):
-        # The same terminal callback from the same root process appears in
-        # both the dispatcher and the agent client sink rows: one event.
-        # The identical row twice within ONE form stays a duplicate.
+        # The same terminal callback from the same root process appears
+        # once by the dispatcher and once per in-process agent client (the
+        # real machine has two, so the sink form appears twice): copies of
+        # one event, in any form and any multiplicity.
         frames, gui, frame, event = self.cycle()
         frames.append(self.sink_event('Starting', 1))
         frames.append(self.sink_event('Succeeded', 1))
