@@ -2497,6 +2497,10 @@ def main():
             except (OSError, ValueError, KeyError):
                 self.set_problems([{'name': '本轮', 'summary': '结果无法读取',
                                     'detail': '请查看日志'}])
+                # The checklist still holds the live "checking" line from the
+                # worker that just exited; rebuild it so a failed check does
+                # not leave a stale progress row behind.
+                self.refresh_checklist()
             if self.action in {'check-assistants', 'recover-assistants'} and self.check_origin is not None:
                 self.session, self.summary_path = self.check_origin
                 self.check_origin = None

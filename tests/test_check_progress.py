@@ -71,6 +71,56 @@ class CheckTimingTests(unittest.TestCase):
         self.assertEqual({e['id'] for e in events},
                          {'wuthering-waves', 'zenless-zone-zero'})
         self.assertEqual(len([e for e in events if e['id'] == 'bettergi']), 0)
+        # progress=None (and omitting the argument) is the plain read-only
+        # check with no event stream at all.
+        with patch('gachaops.assistants.prepare_assistant',
+                   side_effect=lambda row: {'id': row['id'], 'blockers': []}):
+            plain = check_assistants(self.data, progress=None)
+        self.assertEqual([r['id'] for r in plain['assistants']],
+                         ['wuthering-waves', 'zenless-zone-zero', 'bettergi'])
+
+    def test_segment_timing_reads_the_monotonic_clock_with_tolerance(self):
+        """Per-assistant seconds are segments of one monotonic clock, the
+        total is the whole span, and every UTC stamp carries a zero offset."""
+        from gachaops import assistants
+        # t0 total start; per enabled row: began, end; final: total end.
+        ticks = iter([100.0, 100.0, 100.5, 101.1, 101.4, 102.0])
+        events = []
+        with patch.object(assistants.time, 'monotonic', side_effect=lambda: next(ticks)), \
+             patch('gachaops.assistants.prepare_assistant',
+                   side_effect=lambda row: {'id': row['id'], 'blockers': []}):
+            report = check_assistants(self.data, progress=events.append)
+        timing = report['timing']
+        by_id = {row['id']: row for row in timing['assistants']}
+        self.assertAlmostEqual(by_id['wuthering-waves']['seconds'], 0.5, places=3)
+        self.assertAlmostEqual(by_id['zenless-zone-zero']['seconds'], 0.3, places=3)
+        self.assertAlmostEqual(by_id['bettergi']['seconds'], 0.0, places=3)
+        self.assertAlmostEqual(timing['total_seconds'], 2.0, places=3)
+        self.assertAlmostEqual([e for e in events if e['event'] == 'done'][0]['seconds'], 0.5, places=3)
+        self.assertAlmostEqual([e for e in events if e['event'] == 'done'][1]['seconds'], 0.3, places=3)
+        stamps = [timing['started_utc'], timing['finished_utc']] + [e['utc'] for e in events]
+        for stamp in stamps:
+            self.assertEqual(datetime.fromisoformat(stamp).utcoffset(), timedelta(0),
+                             'progress stamps must be timezone-aware UTC')
+
+    def test_progress_write_failures_never_void_the_check(self):
+        """A failing progress side channel is display-only: the report rows
+        stay exactly what a working side channel produced."""
+        def control():
+            with patch('gachaops.assistants.prepare_assistant',
+                       side_effect=lambda row: {'id': row['id'], 'blockers': []}):
+                return check_assistants(self.data, progress=lambda event: None)
+
+        def broken(event):
+            raise OSError('progress stream unavailable')
+        with patch('gachaops.assistants.prepare_assistant',
+                   side_effect=lambda row: {'id': row['id'], 'blockers': []}):
+            surviving = check_assistants(self.data, progress=broken)
+        expected = {key: value for key, value in control().items() if key != 'timing'}
+        actual = {key: value for key, value in surviving.items() if key != 'timing'}
+        self.assertEqual(actual, expected)
+        self.assertEqual({row['id'] for row in surviving['timing']['assistants']},
+                         {'wuthering-waves', 'zenless-zone-zero', 'bettergi'})
 
     def test_check_progress_writer_appends_jsonl_to_the_session(self):
         from gachaops.assistants import CheckProgressWriter
@@ -91,7 +141,8 @@ class CheckTimingTests(unittest.TestCase):
 class CheckReportDedupTests(unittest.TestCase):
     """The ready MXU row used to carry the whole hashed file list twice:
     once at the top level from prepare() and once inside
-    installation_stamp, whose copy capture verified byte-identical. The
+    installation_stamp, whose copy capture verified equal (the fixture's JSON
+    bytes happen to match too, but the guarantee is the verified equality). The
     report keeps the stamped copy only; the run path keeps its own
     descriptor exactly as before."""
 
@@ -181,6 +232,95 @@ class CheckReportDedupTests(unittest.TestCase):
         # Hashed evidence is unchanged: the stamp file list equals what
         # prepare recorded, so no verification semantics moved.
         self.assertEqual(stamped, prepared['native_launch_metadata'])
+
+
+class CheckReportDedupGuardTests(unittest.TestCase):
+    """The dedup is conditional, never unconditional: only a row whose
+    installation_stamp carries the verified native_launch_metadata copy may
+    drop the top-level duplicate. Without that verified copy nothing proves
+    the two are the same, so the top-level key stays."""
+
+    def test_top_level_metadata_survives_without_a_verified_stamp(self):
+        metadata = {'files': [{'path': 'fixture.exe', 'sha256': 'fixture'}]}
+        prepared_rows = (
+            {'blockers': [], 'native_launch_metadata': metadata},
+            {'blockers': [], 'native_launch_metadata': metadata,
+             'installation_stamp': {'probe': {'installation_root': 'x'}, 'files': []}},
+        )
+        for prepared in prepared_rows:
+            with self.subTest(stamp=prepared.get('installation_stamp')):
+                with patch('gachaops.assistants.prepare_assistant', return_value=prepared):
+                    row = check_assistants({'schema_version': 1, 'assistants': [
+                        {'id': 'girls-frontline-2', 'adapter': 'maa-gf2', 'enabled': True}]})['assistants'][0]
+                self.assertIn('native_launch_metadata', row)
+                self.assertEqual(row['native_launch_metadata'], metadata)
+
+
+class CheckCliProgressTests(unittest.TestCase):
+    """The command line goes through the same check_assistants: progress is
+    written only into an explicitly requested --output directory (the bare
+    README usage stays read-only), and a failing writer never changes the
+    report or the exit code."""
+
+    @staticmethod
+    def _run_cli(argv):
+        import contextlib
+        import io
+        import sys as system
+        from gachaops.__main__ import main
+        stream = io.StringIO()
+        with patch.object(system, 'argv', argv), contextlib.redirect_stdout(stream):
+            code = main()
+        return code, json.loads(stream.getvalue())
+
+    @staticmethod
+    def _config(root):
+        # A real synthetic row whose installation root does not exist: the
+        # adapter reports it blocked, which is a real check, quickly.
+        path = root / 'fixture.json'
+        path.write_text(json.dumps({'schema_version': 1, 'assistants': [
+            {'id': 'wuthering-waves', 'adapter': 'ok-ww',
+             'installation_root': str(root / 'missing-install'), 'enabled': True}]},
+            ensure_ascii=False), encoding='utf-8')
+        return path
+
+    def test_cli_without_output_writes_no_progress_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            code, report = self._run_cli(['gachaops', 'check-assistants',
+                                          '--config', str(self._config(root)),
+                                          '--data-root', str(root / 'data')])
+            self.assertEqual(code, 2)
+            self.assertEqual(report['mode'], 'check_only')
+            self.assertEqual(report['assistants'][0]['status'], 'blocked')
+            self.assertEqual(list(root.rglob('check-progress.jsonl')), [],
+                             'the bare CLI check must stay read-only')
+
+    def test_cli_progress_write_failure_keeps_report_and_exit_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config = self._config(root)
+            working = root / 'working-session'
+            code_control, control = self._run_cli(['gachaops', 'check-assistants',
+                                                   '--config', str(config),
+                                                   '--data-root', str(root / 'data'),
+                                                   '--output', str(working)])
+            self.assertEqual(code_control, 2)
+            events = [json.loads(line) for line
+                      in (working / 'check-progress.jsonl').read_text(encoding='utf-8').splitlines()]
+            self.assertEqual([e['event'] for e in events], ['start', 'done'])
+            # A plain file where the session directory should be makes the
+            # writer construction fail; the check itself must not care.
+            unwritable = root / 'plain-file'
+            unwritable.write_text('occupied', encoding='utf-8')
+            code_broken, broken = self._run_cli(['gachaops', 'check-assistants',
+                                                 '--config', str(config),
+                                                 '--data-root', str(root / 'data'),
+                                                 '--output', str(unwritable)])
+            self.assertEqual(code_broken, code_control)
+            for report in (control, broken):
+                report.pop('timing', None)
+            self.assertEqual(broken, control)
 
 
 if __name__ == '__main__':

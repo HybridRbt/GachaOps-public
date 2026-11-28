@@ -205,12 +205,13 @@ def check_assistants(data, progress=None):
 
     progress optionally receives UTC-stamped start/done event dicts so a
     caller can show which assistant is being checked and for how long; it
-    never changes what is checked, how it is hashed or what blocks. The
-    report records per-assistant and total durations with UTC timestamps.
-    Ready rows keep their verified installation stamp but no longer repeat
-    the top-level native launch metadata next to the identical copy inside
-    the stamp: the report used to serialize the whole hashed file list
-    twice. Run-path descriptors keep both, untouched.
+    never changes what is checked, how it is hashed or what blocks, and a
+    progress channel that fails with OSError is ignored rather than voiding
+    the check. The report records per-assistant and total durations with
+    UTC timestamps. Checked rows keep their verified installation stamp but
+    no longer repeat the top-level native launch metadata next to the
+    verified-equal copy inside the stamp: the report used to serialize the
+    whole hashed file list twice. Run-path descriptors keep both, untouched.
     """
     started = time.monotonic()
     started_utc = _utc_now()
@@ -222,7 +223,10 @@ def check_assistants(data, progress=None):
             continue
         began = time.monotonic()
         if progress is not None:
-            progress({'event': 'start', 'id': row['id'], 'utc': _utc_now()})
+            try:
+                progress({'event': 'start', 'id': row['id'], 'utc': _utc_now()})
+            except OSError:
+                pass  # display-only side channel; a failing one never voids the check
         try:
             current = prepare_assistant(row)
             row_out = dict(current, id=row['id'], status='blocked' if current['blockers'] else 'ready')
@@ -231,8 +235,8 @@ def check_assistants(data, progress=None):
                 {'id': row['id'], 'status': 'blocked', 'error': str(exc)}, exc)
         stamp = row_out.get('installation_stamp')
         # The stamped metadata is the copy capture_installation_stamp
-        # recomputed and verified byte-identical to the descriptor's own;
-        # the top-level duplicate carried no extra evidence, only size.
+        # recomputed and verified equal to the descriptor's own; the
+        # top-level duplicate carried no extra evidence, only size.
         if (row_out.get('native_launch_metadata') is not None
                 and isinstance(stamp, dict)
                 and stamp.get('native_launch_metadata') is not None):
@@ -242,8 +246,11 @@ def check_assistants(data, progress=None):
         seconds = time.monotonic() - began
         timings.append({'id': row['id'], 'seconds': round(seconds, 3)})
         if progress is not None:
-            progress({'event': 'done', 'id': row['id'],
-                      'seconds': round(seconds, 3), 'utc': _utc_now()})
+            try:
+                progress({'event': 'done', 'id': row['id'],
+                          'seconds': round(seconds, 3), 'utc': _utc_now()})
+            except OSError:
+                pass
     return {'schema_version': 1, 'mode': 'check_only', 'game_execution': False, 'assistants': rows,
             'timing': {'started_utc': started_utc, 'finished_utc': _utc_now(),
                        'total_seconds': round(time.monotonic() - started, 3),

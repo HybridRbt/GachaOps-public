@@ -5,6 +5,7 @@ import math
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
@@ -1131,6 +1132,184 @@ class DesktopUiTests(unittest.TestCase):
                 window.refresh_check_progress()
                 self.assertEqual(window.check_progress_hint.text(), '正在检查…')
                 window.process.active = False
+                window.recheck_timer.stop(); window.close()
+
+            with patch.object(desktop, 'workspace_root', return_value=root), \
+                 patch.object(desktop, 'elevation_report', return_value={'elevated': True}), \
+                 patch.object(desktop, 'PREVIEW_FACTORY', exercise, create=True), \
+                 patch.object(QApplication, 'exec', return_value=0), \
+                 patch('sys.argv', ['desktop-test', '--config', str(path)]):
+                self.assertEqual(desktop.main(), 0)
+
+        self._release_qt()
+
+    def test_check_progress_hint_follows_latest_start_and_clears_when_check_ends(self):
+        # The live line follows the most recent start event, and once the
+        # check worker is no longer running the rebuilt checklist drops the
+        # line entirely instead of leaving a stale "checking" row behind.
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtCore import QProcess
+        from PySide6.QtWidgets import QApplication
+        from gachaops import desktop
+
+        class Process:
+            active = True
+            def state(self):
+                return QProcess.ProcessState.Running if self.active else QProcess.ProcessState.NotRunning
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / 'fixture.json'
+            path.write_text(json.dumps(dict(schema_version=1, assistants=[dict(
+                id='girls-frontline-2', adapter='maa-gf2',
+                installation_root=str(root), enabled=True)])), encoding='utf-8')
+
+            def exercise(window):
+                window.timer.stop(); window.recheck_timer.stop()
+                check = root / 'runs' / 'gui-check-fixture'
+                check.mkdir(parents=True)
+                window.process = Process(); window.action = 'check-assistants'
+                window.session = check
+                now = datetime.now(timezone.utc)
+                older = (now - timedelta(seconds=30)).isoformat()
+                newer = (now - timedelta(seconds=3)).isoformat()
+                (check / 'check-progress.jsonl').write_text('\n'.join(json.dumps(e, ensure_ascii=False) for e in [
+                    {'event': 'start', 'id': 'girls-frontline-2', 'utc': older},
+                    {'event': 'start', 'id': 'wuthering-waves', 'utc': newer},
+                ]) + '\n', encoding='utf-8')
+                window.refresh_checklist()
+                # The latest start wins, not the first one.
+                self.assertIn(desktop.NAMES['wuthering-waves'], window.check_progress_hint.text())
+                self.assertNotIn(desktop.NAMES['girls-frontline-2'], window.check_progress_hint.text())
+                # The check worker is gone: the rebuilt checklist must not
+                # recreate the hint row at all.
+                window.process.active = False
+                window.refresh_checklist()
+                self.assertIsNone(getattr(window, 'check_progress_hint', None))
+                for index in range(window.checklist.count()):
+                    item = window.checklist.itemAt(index)
+                    widget = item.widget() if item else None
+                    if widget is not None:
+                        self.assertNotIn('正在检查', getattr(widget, 'text', lambda: '')())
+                window.recheck_timer.stop(); window.close()
+
+            with patch.object(desktop, 'workspace_root', return_value=root), \
+                 patch.object(desktop, 'elevation_report', return_value={'elevated': True}), \
+                 patch.object(desktop, 'PREVIEW_FACTORY', exercise, create=True), \
+                 patch.object(QApplication, 'exec', return_value=0), \
+                 patch('sys.argv', ['desktop-test', '--config', str(path)]):
+                self.assertEqual(desktop.main(), 0)
+
+        self._release_qt()
+
+    def test_check_assistants_cli_end_to_end_feeds_the_window(self):
+        # Real end-to-end (issue #28): the same worker entry the GUI spawns
+        # runs `check-assistants` via __main__ on a synthetic config. The
+        # session ends up with the genuinely emitted start/done events, the
+        # worker log stays exactly the whole JSON report, and the window's
+        # own poll() turns the progress file into the live label text.
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtCore import QProcess
+        from PySide6.QtWidgets import QApplication
+        from gachaops import desktop
+
+        class Process:
+            active = True
+            def state(self):
+                return QProcess.ProcessState.Running if self.active else QProcess.ProcessState.NotRunning
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config = root / 'fixture.json'
+            config.write_text(json.dumps(dict(schema_version=1, assistants=[dict(
+                id='wuthering-waves', adapter='ok-ww',
+                installation_root=str(root / 'missing-install'), enabled=True)]),
+                ensure_ascii=False), encoding='utf-8')
+            session = root / 'session'
+            session.mkdir()
+            log = session / 'worker.log'
+            saved_out, saved_err = sys.stdout, sys.stderr
+            try:
+                code = desktop.worker(['--log', str(log), 'check-assistants',
+                                       '--config', str(config), '--output', str(session)])
+            finally:
+                sys.stdout, sys.stderr = saved_out, saved_err
+            self.assertEqual(code, 2)  # the synthetic installation is blocked
+            report = json.loads(log.read_text(encoding='utf-8'))
+            self.assertEqual(report['mode'], 'check_only')
+            self.assertEqual([row['status'] for row in report['assistants']], ['blocked'])
+            events = [json.loads(line) for line
+                      in (session / 'check-progress.jsonl').read_text(encoding='utf-8').splitlines()]
+            self.assertEqual([(e['event'], e['id']) for e in events],
+                             [('start', 'wuthering-waves'), ('done', 'wuthering-waves')])
+            self.assertIn('seconds', events[1])
+
+            def exercise(window):
+                window.timer.stop(); window.recheck_timer.stop()
+                window.process = Process(); window.action = 'check-assistants'
+                window.session = session
+                window.refresh_checklist()
+                window.poll()
+                self.assertIn(desktop.NAMES['wuthering-waves'], window.check_progress_hint.text())
+                self.assertRegex(window.check_progress_hint.text(), r'已用 \d+ 秒')
+                # A later start event must reach the label through poll()
+                # alone — that is the live-refresh contract.
+                later = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+                with (session / 'check-progress.jsonl').open('a', encoding='utf-8') as stream:
+                    stream.write(json.dumps({'event': 'start', 'id': 'girls-frontline-2',
+                                             'utc': later}, ensure_ascii=False) + '\n')
+                window.poll()
+                self.assertIn(desktop.NAMES['girls-frontline-2'], window.check_progress_hint.text())
+                self.assertNotIn(desktop.NAMES['wuthering-waves'], window.check_progress_hint.text())
+                window.process.active = False
+                window.recheck_timer.stop(); window.close()
+
+            with patch.object(desktop, 'workspace_root', return_value=root), \
+                 patch.object(desktop, 'elevation_report', return_value={'elevated': True}), \
+                 patch.object(desktop, 'PREVIEW_FACTORY', exercise, create=True), \
+                 patch.object(QApplication, 'exec', return_value=0), \
+                 patch('sys.argv', ['desktop-test', '--config', str(config)]):
+                self.assertEqual(desktop.main(), 0)
+
+        self._release_qt()
+
+    def test_unreadable_check_result_clears_the_progress_hint(self):
+        # When the finished check worker's log cannot be read as a report,
+        # the failure branch must still rebuild the checklist so the stale
+        # "checking <assistant>" line does not survive a failed check.
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtCore import QProcess
+        from PySide6.QtWidgets import QApplication
+        from gachaops import desktop
+
+        class Process:
+            active = True
+            def state(self):
+                return QProcess.ProcessState.Running if self.active else QProcess.ProcessState.NotRunning
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / 'fixture.json'
+            path.write_text(json.dumps(dict(schema_version=1, assistants=[dict(
+                id='girls-frontline-2', adapter='maa-gf2',
+                installation_root=str(root), enabled=True)])), encoding='utf-8')
+
+            def exercise(window):
+                window.timer.stop(); window.recheck_timer.stop()
+                session = root / 'runs' / 'gui-check-fixture'
+                session.mkdir(parents=True)
+                window.process = Process(); window.action = 'check-assistants'
+                window.session = session
+                started = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
+                (session / 'check-progress.jsonl').write_text(
+                    json.dumps({'event': 'start', 'id': 'girls-frontline-2', 'utc': started},
+                               ensure_ascii=False) + '\n', encoding='utf-8')
+                (session / 'worker.log').write_text('not a report at all\n', encoding='utf-8')
+                window.refresh_checklist()
+                self.assertIsNotNone(window.check_progress_hint)
+                window.process.active = False
+                window.finished(0, QProcess.ExitStatus.NormalExit)
+                self.assertIsNone(getattr(window, 'check_progress_hint', None))
                 window.recheck_timer.stop(); window.close()
 
             with patch.object(desktop, 'workspace_root', return_value=root), \
