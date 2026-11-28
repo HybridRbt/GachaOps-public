@@ -190,6 +190,63 @@ class MaaEndCallbackFormTests(unittest.TestCase):
         # Without the event marker a row is simply not a callback.
         self.assertIsNone(maaend.task_event('[2026-11-28 12:00:00.000][INF][Px123][Tx1] unrelated row'))
 
+    def test_details_payload_is_located_by_decoding_not_by_brackets(self):
+        # The payload runs to its true JSON end: strings containing ']',
+        # arrays, nested objects and escaped characters are all legal in
+        # both row forms; only a broken envelope after the payload raises.
+        legal = [
+            {'task_id': 1, 'entry': 'task[1]'},
+            {'task_id': 1, 'extra': []},
+            {'task_id': 1, 'nested': {'key': ['v]', '{']}},
+            {'task_id': 1, 'escaped': 'quote\" brace} bracket]'},
+        ]
+        for payload in legal:
+            for row in (
+                frame('[Utils/EventDispatcher.hpp][L65][notify] !!!OnEventNotify!!! [handle=true] '
+                      '[msg=Tasker.Task.Succeeded] [details=' + json.dumps(payload) + ']'),
+                sink_event('Succeeded', 1, raw_details=json.dumps(payload)),
+            ):
+                with self.subTest(payload=payload, form='sink' if 'details_json' in row else 'dispatcher'):
+                    name, details, form = maaend.task_event(row)
+                    self.assertEqual(details, payload)
+                    self.assertEqual(name, 'Succeeded')
+        for row in ('[t][INF][Px1][msg=Tasker.Task.Succeeded] [details={"task_id": 1} garbage]',
+                    '[t][TRC][Px1][message=Tasker.Task.Succeeded] [details_json={"task_id": 1} garbage] [x]',
+                    '[t][INF][Px1][msg=Tasker.Task.Succeeded] [details={"task_id": 1}{"b": 2}]'):
+            with self.subTest(broken_envelope=row[25:60]):
+                with self.assertRaisesRegex(ValueError, 'unreadable'):
+                    maaend.task_event(row)
+
+    def test_null_hash_carries_no_identity_and_other_types_raise(self):
+        # Convention: a missing OR null hash means the copy carries no
+        # hash and does not participate in comparison, wherever it sits;
+        # a string participates; any other type cannot be read as an
+        # identity and blocks the round as an unreadable callback.
+        base = [frame('[Logger] MAA Process Start'), event('Starting', 1)]
+        logs = [gui_tagged('Task', '实例 全套日常: 任务已提交, task_ids: [1]'),
+                gui('自动执行任务完成，关闭自身')]
+
+        def dispatcher_terminal(extra):
+            payload = dict({'task_id': 1, 'entry': 'task-1'}, **extra)
+            return frame('[Utils/EventDispatcher.hpp][L65][notify] !!!OnEventNotify!!! [handle=true] '
+                         f'[msg=Tasker.Task.Succeeded] [details=' + json.dumps(payload) + ']')
+
+        null_dispatch = dispatcher_terminal({'hash': None})
+        hash_a_sink = sink_event('Succeeded', 1, extra={'hash': 'a' * 16})
+        hash_a_dispatch = dispatcher_terminal({'hash': 'a' * 16})
+        for name, terminals in {
+            'null first': [null_dispatch, hash_a_sink, hash_a_dispatch],
+            'null middle': [hash_a_dispatch, null_dispatch, hash_a_sink],
+            'null last': [hash_a_dispatch, hash_a_sink, null_dispatch],
+        }.items():
+            with self.subTest(position=name):
+                result = maaend.evaluate(base + terminals, logs, 0, 123, '全套日常')
+                self.assertEqual(result['status'], 'success')
+        for bad in (5, [], {}, True):
+            with self.subTest(hash_type=type(bad).__name__):
+                with self.assertRaisesRegex(ValueError, 'unreadable'):
+                    maaend.evaluate(base + [dispatcher_terminal({'hash': bad})], logs, 0, 123, '全套日常')
+
     def test_unreadable_details_block_the_round(self):
         frames = [frame('[Logger] MAA Process Start'), event('Starting', 1),
                   sink_event('Succeeded', 1, raw_details='{"task_id": 1,}')]

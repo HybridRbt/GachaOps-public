@@ -186,8 +186,9 @@ GUI = re.compile(r'^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \w+\s+\[(?P<ta
 # [details_json=…] form. Whatever decorations follow the details on a
 # row are not part of this contract.
 EVENT_MARKER = re.compile(r'\[(?:msg|message)=Tasker\.Task\.(Starting|Succeeded|Failed)\]')
-EVENT_DISPATCHER = re.compile(r'\[msg=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details=(.*)\]\s*$')
-EVENT_SINK = re.compile(r'\[message=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details_json=(.*?)\]')
+EVENT_DISPATCHER = re.compile(r'\[msg=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details=')
+EVENT_SINK = re.compile(r'\[message=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details_json=')
+_JSON_DECODER = json.JSONDecoder()
 # The braced dispatcher form only. maagf2's older judgment reads it
 # directly and keeps its own skip-vs-block semantics; task_event above is
 # the strict recognizer the MaaEnd/MXU judgments use.
@@ -203,6 +204,12 @@ def task_event(line):
     is corruption of critical evidence, never "not a callback": raise so
     the round reads as unconfirmed with that reason instead of silently
     skipping the row. Only a row without the marker is not a callback.
+
+    The payload is located by decoding JSON from the envelope's end
+    (raw_decode), so strings containing ']', arrays, nested objects and
+    escapes run to their true end. The closing envelope ']' must follow
+    the payload; the dispatcher form allows nothing after it (trailing
+    whitespace excepted), the sink form may carry trailing decorations.
     """
     if EVENT_MARKER.search(line) is None:
         return None
@@ -212,12 +219,38 @@ def task_event(line):
     if match is None:
         raise ValueError('unreadable Maa task callback details')
     try:
-        details = json.loads(match[2])
+        details, payload_end = _JSON_DECODER.raw_decode(line, match.end())
     except ValueError:
         raise ValueError('unreadable Maa task callback details')
     if not isinstance(details, dict):
         raise ValueError('unreadable Maa task callback details')
-    return match[1], details, 'dispatcher' if 'msg=' in match[0] else 'agent_sink'
+    rest = line[payload_end:]
+    if 'msg=' in match[0]:
+        if re.fullmatch(r'\s*\]\s*', rest) is None:
+            raise ValueError('unreadable Maa task callback details')
+        return match[1], details, 'dispatcher'
+    if re.match(r'\s*\]', rest) is None:
+        raise ValueError('unreadable Maa task callback details')
+    return match[1], details, 'agent_sink'
+
+
+def _hash_identity(details):
+    """The hash field as a comparable identity string, or None.
+
+    Convention: a missing field and an explicit null both mean the copy
+    carries no hash and does not participate in comparison (membership is
+    decided by key presence, never by a None value). A string is the
+    identity. Any other type — number, array, object, boolean — cannot be
+    read as an identity and counts as an unreadable callback.
+    """
+    if 'hash' not in details:
+        return None
+    value = details['hash']
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError('unreadable Maa task callback details')
+    return value
 
 
 def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance, file_starts=()):
@@ -274,16 +307,18 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance, file_starts=
                     # same event compares against that reference, wherever
                     # hash-less copies sit. A different event name for the
                     # same task blocks in any form.
-                    if 'hash' in details:
-                        reference = hash_reference.get(task_id)
-                        if reference is None:
-                            hash_reference[task_id] = details['hash']
-                        elif details['hash'] != reference:
-                            raise ValueError('Maa task terminal callbacks disagree about the task')
+                    identity = _hash_identity(details)
+                    if identity is not None:
+                        if task_id in hash_reference:
+                            if identity != hash_reference[task_id]:
+                                raise ValueError('Maa task terminal callbacks disagree about the task')
+                        else:
+                            hash_reference[task_id] = identity
                     continue
                 statuses[task_id] = (event_name, form, details)
-                if 'hash' in details:
-                    hash_reference[task_id] = details['hash']
+                identity = _hash_identity(details)
+                if identity is not None:
+                    hash_reference[task_id] = identity
                 entries[task_id] = details.get('entry', str(task_id))
     for line in gui_lines:
         event = GUI.fullmatch(line)

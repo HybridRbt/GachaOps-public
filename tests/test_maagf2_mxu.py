@@ -849,6 +849,41 @@ class MxuCompletionTests(unittest.TestCase):
         self.write_cycle(frames, gui)
         self.assertEqual(self.observe()['status'], 'completion_unconfirmed')
 
+    def test_grown_tail_marker_is_not_a_rotation_boundary(self):
+        # The MXU reader's fresh-file guard, pinned on the observe path: a
+        # file that already exists at bind time grows a second marker in
+        # its new tail — continuation, not rotation.
+        native = self.root / 'debug/maafw.log'
+        native.write_text('old session\n', encoding='utf-8')
+        _, self.cursor = self.mxu.bind_execution(self.current, self.root / 'node')
+        frames, gui, _, _ = self.cycle()
+        with native.open('a', encoding='utf-8') as stream:
+            stream.write('\n'.join(frames) + '\n')
+            later = (datetime.now() + timedelta(milliseconds=300)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+            stream.write(f'[{later}][DBG][Px123][Tx1][Logger] MAA Process Start\n')
+        (self.root / 'debug/2026-11-04-1.log').write_text('\n'.join(gui) + '\n', encoding='utf-8')
+        result = self.observe()
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('ambiguous', result.get('reason', ''))
+
+    def test_marker_at_the_head_of_a_grown_tail_is_not_rotation_either(self):
+        # The tail's first line being a marker must not read as a file
+        # head: after a legitimate fresh-file rotation, a marker starting
+        # the grown tail of the pre-existing file is still ambiguous.
+        native = self.root / 'debug/maafw.log'
+        native.write_text('old session\n', encoding='utf-8')
+        _, self.cursor = self.mxu.bind_execution(self.current, self.root / 'node')
+        frames, gui, frame, event = self.cycle()
+        (self.root / 'debug/maafw.bak.fixture.log').write_text('\n'.join(frames[:3]) + '\n', encoding='utf-8')
+        with native.open('a', encoding='utf-8') as stream:
+            later = (datetime.now() + timedelta(milliseconds=300)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+            stream.write(f'[{later}][DBG][Px123][Tx1][Logger] MAA Process Start\n')
+            stream.write('\n'.join(frames[3:]) + '\n')
+        (self.root / 'debug/2026-11-04-1.log').write_text('\n'.join(gui) + '\n', encoding='utf-8')
+        result = self.observe()
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('ambiguous', result.get('reason', ''))
+
     def test_rotation_markers_and_their_impostors(self):
         # Rotation is a file-boundary fact: the root rewrites its init
         # marker at the head of every rotated native log, and only a
