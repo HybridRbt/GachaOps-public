@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import tempfile
@@ -23,10 +23,31 @@ def gui(message):
     return datetime.now().strftime('%Y-%m-%d %H:%M:%S') + ' INFO  [App] ' + message
 
 
+def gui_tagged(tag, message):
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S') + f' INFO  [{tag}] ' + message
+
+
+def sink_event(status, task_id, entry=None, pid=123, extra=None, raw_details=None):
+    # The agent client's TRC row for the same tasker event. The trailing
+    # decorations real rows carry (for example [trans_arg=true]) are not
+    # part of the contract and are deliberately absent here.
+    stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+    if raw_details is None:
+        details = json.dumps({'entry': f'task-{task_id}' if entry is None else entry,
+                              'task_id': task_id, **(extra or {})})
+    else:
+        details = raw_details
+    return (f'[{stamp}][TRC][Px{pid}][Tx1][AgentClient.cpp][L2893]'
+            f'[MaaNS::AgentNS::ClientNS::AgentClient::tasker_event_sink] '
+            f'[handle=true] [message=Tasker.Task.{status}] '
+            f'[details_json={details}] ')
+
+
 def cycle(failed=False):
     return [frame('[Logger] MAA Process Start'), event('Starting', 1), event('Succeeded', 1),
             event('Starting', 2), event('Failed' if failed else 'Succeeded', 2)], [
-                gui('实例 全套日常: 任务已提交, task_ids: [1,2]'), gui('自动执行任务完成，关闭自身')]
+                gui_tagged('Task', '实例 全套日常: 任务已提交, task_ids: [1,2]'),
+                gui('自动执行任务完成，关闭自身')]
 
 
 class MaaEndTests(unittest.TestCase):
@@ -46,8 +67,11 @@ class MaaEndTests(unittest.TestCase):
         self.assertEqual(maaend.evaluate(frames, logs, 1, 123, '全套日常')['status'], 'failed')
         with self.assertRaisesRegex(ValueError, 'not owned'):
             maaend.evaluate(frames, logs, 0, 456, '全套日常')
-        with self.assertRaisesRegex(ValueError, 'duplicate'):
-            maaend.evaluate(frames + frames[-1:], logs, 0, 123, '全套日常')
+        # An exact repeat of a terminal row is the framework's own
+        # multi-site logging (the real round writes the sink form twice):
+        # same event, one event. A contradictory repeat is what raises.
+        self.assertEqual(maaend.evaluate(frames + frames[-1:], logs, 0, 123, '全套日常')['status'],
+                         'success')
 
     def test_snapshot_clear_rotation_and_old_log_isolation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -131,3 +155,173 @@ class MaaEndTests(unittest.TestCase):
             # An agent initialization cannot establish root initialization.
             native.write_text('\n'.join(frames[1:] + shared) + '\n', encoding='utf-8')
             self.assertEqual(maaend.observe(cursor, 0, 123, [owner, agent])['status'], 'completion_unconfirmed')
+
+
+class MaaEndCallbackFormTests(unittest.TestCase):
+    """The live-log row shapes (issue #31) and their review round: TRC sink
+    rows are callbacks, both forms count once, disagreements between the
+    forms block, and unreadable details never read as "not a callback"."""
+
+    def test_task_event_raises_on_a_row_it_cannot_read(self):
+        # A row that matches a callback form but whose braced details do
+        # not parse is corruption of critical evidence: raise, so the round
+        # reads as unconfirmed instead of silently skipping the row. A row
+        # that does not even match a callback form stays "not a callback".
+        for raw in ('{"task_id": 1,}', '{,}'):
+            for row in (
+                frame('[Utils/EventDispatcher.hpp][L65][notify] !!!OnEventNotify!!! [handle=true] '
+                      f'[msg=Tasker.Task.Succeeded] [details={raw}]'),
+                sink_event('Succeeded', 1, raw_details=raw),
+            ):
+                with self.subTest(raw=raw, form='sink' if 'details_json' in row else 'dispatcher'):
+                    with self.assertRaisesRegex(ValueError, 'unreadable'):
+                        maaend.task_event(row)
+        for row in ('[2026-11-28 12:00:00.000][INF][Px123][Tx1][msg=Tasker.Task.Succeeded] [details=[]]',
+                    '[2026-11-28 12:00:00.000][INF][Px123][Tx1] unrelated row'):
+            with self.subTest(not_a_callback=row[-30:]):
+                self.assertIsNone(maaend.task_event(row))
+
+    def test_unreadable_details_block_the_round(self):
+        frames = [frame('[Logger] MAA Process Start'), event('Starting', 1),
+                  sink_event('Succeeded', 1, raw_details='{"task_id": 1,}')]
+        logs = [gui_tagged('Task', '实例 全套日常: 任务已提交, task_ids: [1]'),
+                gui('自动执行任务完成，关闭自身')]
+        with self.assertRaisesRegex(ValueError, 'unreadable'):
+            maaend.evaluate(frames, logs, 0, 123, '全套日常')
+
+    def test_trc_sink_rows_alone_drive_the_judgment(self):
+        frames = [frame('[Logger] MAA Process Start'),
+                  sink_event('Starting', 1), sink_event('Succeeded', 1),
+                  sink_event('Starting', 2), sink_event('Succeeded', 2)]
+        logs = [gui_tagged('Task', '实例 全套日常: 任务已提交, task_ids: [1,2]'),
+                gui('自动执行任务完成，关闭自身')]
+        result = maaend.evaluate(frames, logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'success')
+        self.assertEqual(result['task_statuses'], {'1': 'Succeeded', '2': 'Succeeded'})
+
+    def test_both_forms_of_one_terminal_count_once(self):
+        # Each task's terminal arrives once per form (dispatcher + sink).
+        frames = [frame('[Logger] MAA Process Start'), event('Starting', 1),
+                  event('Succeeded', 1), sink_event('Succeeded', 1),
+                  sink_event('Starting', 2), sink_event('Succeeded', 2),
+                  event('Succeeded', 2)]
+        logs = [gui_tagged('Task', '实例 全套日常: 任务已提交, task_ids: [1,2]'),
+                gui('自动执行任务完成，关闭自身')]
+        result = maaend.evaluate(frames, logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'success')
+
+    def test_same_form_repeats_are_the_real_shape_and_stay_one_event(self):
+        # The real machine logs each terminal once by the dispatcher and
+        # once per in-process agent client — the sink form legitimately
+        # appears twice (observed on the real round). Copies of the same
+        # event, in any form and any multiplicity, are one event; a
+        # different event name for the same task is the duplicate that
+        # blocks, in any form order.
+        logs = [gui_tagged('Task', '实例 全套日常: 任务已提交, task_ids: [1]'),
+                gui('自动执行任务完成，关闭自身')]
+        healthy = [frame('[Logger] MAA Process Start'), event('Starting', 1),
+                   event('Succeeded', 1), sink_event('Succeeded', 1),
+                   sink_event('Succeeded', 1)]
+        result = maaend.evaluate(healthy, logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'success')
+        self.assertEqual(result['task_statuses'], {'1': 'Succeeded'})
+        for contradicting in (event('Failed', 1), sink_event('Failed', 1)):
+            with self.subTest(contradiction='sink' if 'details_json' in contradicting else 'dispatcher'):
+                frames = [frame('[Logger] MAA Process Start'), event('Starting', 1),
+                          event('Succeeded', 1), sink_event('Succeeded', 1), contradicting]
+                with self.assertRaisesRegex(ValueError, 'duplicate'):
+                    maaend.evaluate(frames, logs, 0, 123, '全套日常')
+
+    def test_cross_form_disagreement_about_the_task_blocks(self):
+        base = [frame('[Logger] MAA Process Start'), event('Starting', 1)]
+        logs = [gui_tagged('Task', '实例 全套日常: 任务已提交, task_ids: [1]'),
+                gui('自动执行任务完成，关闭自身')]
+
+        def dispatcher_terminal(extra):
+            payload = dict({'task_id': 1, 'entry': 'task-1'}, **extra)
+            return frame('[Utils/EventDispatcher.hpp][L65][notify] !!!OnEventNotify!!! [handle=true] '
+                         f'[msg=Tasker.Task.Succeeded] [details=' + json.dumps(payload) + ']')
+
+        # The hash is the task identity the two log forms share: a
+        # contradiction there means the rows describe different tasks.
+        with self.assertRaisesRegex(ValueError, 'disagree'):
+            maaend.evaluate(base + [dispatcher_terminal({'hash': 'b' * 16}),
+                                    sink_event('Succeeded', 1, extra={'hash': 'a' * 16})],
+                            logs, 0, 123, '全套日常')
+        # The entry spelling and the per-callback uuid legitimately differ
+        # between the two logging sites on a real machine (observed on the
+        # real force-stop round, where every other field matched): they are
+        # not a disagreement. Identity fields present on only one side are
+        # not a disagreement either.
+        result = maaend.evaluate(base + [event('Succeeded', 1),
+                                         sink_event('Succeeded', 1, entry='other-entry',
+                                                    extra={'uuid': 'different'})],
+                                 logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'success')
+        result = maaend.evaluate(base + [dispatcher_terminal({'hash': 'a' * 16}),
+                                         sink_event('Succeeded', 1, extra={'hash': 'a' * 16})],
+                                 logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'success')
+
+    def test_sink_row_with_invalid_task_identity_blocks(self):
+        frames = [frame('[Logger] MAA Process Start'), event('Starting', 1),
+                  sink_event('Succeeded', 1, raw_details='{"task_id": "one", "entry": "task-1"}')]
+        logs = [gui_tagged('Task', '实例 全套日常: 任务已提交, task_ids: [1]'),
+                gui('自动执行任务完成，关闭自身')]
+        with self.assertRaisesRegex(ValueError, 'identity'):
+            maaend.evaluate(frames, logs, 0, 123, '全套日常')
+
+    def test_submission_payload_is_read_only_from_task_rows(self):
+        # The submitted batch comes from the [Task] row. A row tagged
+        # [MAA] or [App] that carries the very same submission payload is
+        # not a second batch.
+        logs = [gui_tagged('Task', '实例 全套日常: 任务已提交, task_ids: [1,2]'),
+                gui_tagged('MAA', '实例 全套日常: 任务已提交, task_ids: [1,2]'),
+                gui_tagged('App', '实例 全套日常: 任务已提交, task_ids: [1,2]'),
+                gui('自动执行任务完成，关闭自身')]
+        frames, _ = cycle()
+        result = maaend.evaluate(frames, logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'success')
+        self.assertEqual(result['submitted_batches'], [[1, 2]])
+
+
+class MaaEndInitMarkerTests(unittest.TestCase):
+    """Rotation is a file-boundary fact, not a timestamp order: the root
+    rewrites its init marker at the head of every rotated native log, so a
+    second marker is a rotation only there. Any other second marker —
+    whatever its timestamp says — stays an ambiguous re-initialization."""
+
+    @staticmethod
+    def split_cycle():
+        frames, logs = cycle()
+        return frames[:3], frames[3:], logs  # marker + task 1 | task 2
+
+    def test_marker_at_the_head_of_a_rotated_file_is_rotation(self):
+        first, second, logs = self.split_cycle()
+        rotated = [frame('[Logger] MAA Process Start')] + second
+        result = maaend.evaluate(first + rotated, logs, 0, 123, '全套日常',
+                                 file_starts={0, len(first)})
+        self.assertEqual(result['status'], 'success')
+
+    def test_backwards_marker_mid_file_is_ambiguous_with_no_other_contradiction(self):
+        # Only the backwards marker: no conflicting callback of any kind.
+        frames, logs = cycle()
+        backwards = (datetime.now() - timedelta(seconds=5)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+        frames = frames + [f'[{backwards}][DBG][Px123][Tx1][Logger] MAA Process Start']
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            maaend.evaluate(frames, logs, 0, 123, '全套日常')
+
+    def test_later_marker_mid_file_stays_ambiguous(self):
+        # Clock rollback can make stale rows carry later timestamps; the
+        # timestamp order alone must never admit a second marker.
+        frames, logs = cycle()
+        later = (datetime.now() + timedelta(seconds=5)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+        frames = frames + [f'[{later}][DBG][Px123][Tx1][Logger] MAA Process Start']
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            maaend.evaluate(frames, logs, 0, 123, '全套日常')
+
+    def test_foreign_pid_marker_is_refused(self):
+        frames, logs = cycle()
+        frames = frames + [frame('[Logger] MAA Process Start', 456)]
+        with self.assertRaisesRegex(ValueError, 'not owned'):
+            maaend.evaluate(frames, logs, 0, 123, '全套日常')

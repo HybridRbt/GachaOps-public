@@ -172,19 +172,29 @@ def bind_execution(current, directory):
 
 
 FRAME = re.compile(r'^\[(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\]\[\w+\]\[Px(?P<pid>\d+)\].*')
-# The GUI log tags its rows [Task], [App], [MAA] and [Config]; only Task
-# rows carry the submission and completion markers the judgment reads.
-GUI = re.compile(r'^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \w+\s+\[(?:Task|App|MAA)\] (?P<message>.*)$')
+# The GUI log tags its rows [Task], [App], [MAA] and [Config]. The
+# submitted batch is read only from [Task] rows — the completion marker
+# arrives on [App] rows, and a submission payload on any other tag is not
+# a batch (the GUI's own [MAA] duplicates spell their field differently
+# and must stay inert).
+GUI = re.compile(r'^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \w+\s+\[(?P<tag>Task|App|MAA)\] (?P<message>.*)$')
 EVENT = re.compile(r'\[msg=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details=(\{.*\})\]\s*$')
 # The same tasker events surface twice per run on real machines (issue
 # #31): the framework dispatcher logs them at INF in the [msg=…]
 # [details=…] form and the agent client sink logs them at TRC in the
-# [message=…] [details_json=…] form.
+# [message=…] [details_json=…] form. Whatever decorations follow the
+# details on a row are not part of this contract.
 EVENT_SINK = re.compile(r'\[message=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details_json=(\{.*\})\]')
 
 
 def task_event(line):
-    """(event, details, form) from either tasker callback row, else None."""
+    """(event, details, form) from either tasker callback row, else None.
+
+    A row that matches a callback form but whose details cannot be read —
+    broken JSON, or JSON that is not an object — is corruption of critical
+    evidence, never "not a callback": raise so the round reads as
+    unconfirmed with that reason instead of silently skipping the row.
+    """
     match = EVENT.search(line)
     form = 'dispatcher'
     if match is None:
@@ -195,27 +205,36 @@ def task_event(line):
     try:
         details = json.loads(match[2])
     except ValueError:
-        return None
+        raise ValueError('unreadable Maa task callback details')
     if not isinstance(details, dict):
-        return None
+        raise ValueError('unreadable Maa task callback details')
     return match[1], details, form
 
 
-def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
+def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance, file_starts=()):
+    """Judge one run from its native rows.
+
+    file_starts carries the frame_lines indexes where a new native log
+    file begins (rotation boundaries). The root rewrites its init marker
+    at the head of every rotated file, so a second marker is a rotation
+    only there; any other second marker — whatever its timestamp says,
+    and clock rollback can make stale rows carry later ones — stays an
+    ambiguous re-initialization.
+    """
     initialized = False
-    init_stamps = []
+    marker_seen = False
     submitted, statuses, entries, starts = [], {}, {}, set()
     quit_seen = False
-    for line in frame_lines:
+    for index, line in enumerate(frame_lines):
         event = FRAME.fullmatch(line)
         if not event:
             continue
         if int(event['pid']) != root_pid:
             raise ValueError('MaaFramework log writer is not owned root')
         if '[Logger] MAA Process Start' in line:
-            initialized = True
-            init_stamps.append(datetime.strptime(
-                event['time'], '%Y-%m-%d %H:%M:%S.%f').timestamp())
+            if marker_seen and index not in file_starts:
+                raise ValueError('MaaFramework root initialization is ambiguous')
+            marker_seen = initialized = True
         callback = task_event(line)
         if callback:
             event_name, details, form = callback
@@ -227,12 +246,23 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
             else:
                 seen = statuses.get(task_id)
                 if seen is not None:
-                    if seen[0] != event_name or seen[1] == form:
+                    if seen[0] != event_name:
                         raise ValueError('duplicate Maa task terminal callback')
-                    # The same terminal event recorded once per log form
-                    # (dispatcher row and agent sink row): one event.
+                    # The same terminal event is logged through several
+                    # sites in one process — on the real machine once by
+                    # the dispatcher and once per in-process agent client,
+                    # so the agent sink form legitimately appears twice —
+                    # and the copies are not byte-equal: the entry spelling
+                    # and the per-callback uuid differ between sites. Every
+                    # copy still names the same task, and the hash (the
+                    # task identity the framework stamps) matched on all
+                    # observed copies: a hash contradiction is the only
+                    # identity disagreement that reads as one.
+                    for key in ('hash',):
+                        if key in seen[2] and key in details and seen[2][key] != details[key]:
+                            raise ValueError('Maa task terminal callbacks disagree about the task')
                     continue
-                statuses[task_id] = (event_name, form)
+                statuses[task_id] = (event_name, form, details)
                 entries[task_id] = details.get('entry', str(task_id))
     for line in gui_lines:
         event = GUI.fullmatch(line)
@@ -240,24 +270,18 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
             continue
         message = event['message']
         prefix = f'实例 {instance}: 任务已提交, task_ids: '
-        if message.startswith(prefix):
+        if event['tag'] == 'Task' and message.startswith(prefix):
             ids = json.loads(message[len(prefix):])
             if not isinstance(ids, list) or not ids or any(type(i) is not int or i <= 0 for i in ids) or len(set(ids)) != len(ids):
                 raise ValueError('invalid submitted Maa task list')
             submitted.append(ids)
         if message == '自动执行任务完成，关闭自身':
             quit_seen = True
-    # The root process rewrites the init marker at every framework log
-    # rotation (same process, same file sequence, timestamps marching
-    # forward) — that is not a re-initialization. Only a marker that runs
-    # backwards against the sequence is one, and stays ambiguous.
-    if any(later < earlier for earlier, later in zip(init_stamps, init_stamps[1:])):
-        raise ValueError('MaaFramework root initialization is ambiguous')
     # Started task IDs must equal the single submitted batch: an extra Starting
     # without a terminal callback is unfinished work, never confirmed success.
     complete = (initialized and len(submitted) == 1 and set(submitted[0]) == set(statuses)
                 and starts == set(submitted[0]) and quit_seen)
-    failed = [entries[i] for i, (status, _) in statuses.items() if status == 'Failed']
+    failed = [entries[i] for i, status in statuses.items() if status[0] == 'Failed']
     status = 'completion_unconfirmed'
     if initialized and exit_code is not None and exit_code != 0:
         status = 'failed'
@@ -272,6 +296,7 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
 def observe(cursor, exit_code, root_pid, owned):
     try:
         frames, gui = [], []
+        file_starts = set()
         auxiliary_writers = {}
         lower = cursor.captured_at_ns / 1e9 - 1
         if not any(r.get('pid') == root_pid and r.get('in_owned_job') is True for r in owned):
@@ -296,15 +321,17 @@ def observe(cursor, exit_code, root_pid, owned):
             # Native autoClearLogsOnLaunch may delete/replace the logs. A fresh
             # file still must prove this run's timestamp and exact root writer.
             content = content[:content.rfind(b'\n') + 1]
+            native = path.name.startswith('maafw')
+            first_native_line = True
             for line in content.decode('utf-8', errors='strict').splitlines():
-                event = FRAME.fullmatch(line) if path.name.startswith('maafw') else GUI.fullmatch(line)
+                event = FRAME.fullmatch(line) if native else GUI.fullmatch(line)
                 if not event:
                     continue
-                fmt = '%Y-%m-%d %H:%M:%S.%f' if path.name.startswith('maafw') else '%Y-%m-%d %H:%M:%S'
+                fmt = '%Y-%m-%d %H:%M:%S.%f' if native else '%Y-%m-%d %H:%M:%S'
                 stamp = datetime.strptime(event['time'], fmt).timestamp()
                 if stamp < lower:
                     raise ValueError('MaaEnd log contains old events after replacement')
-                if path.name.startswith('maafw') and int(event['pid']) != root_pid:
+                if native and int(event['pid']) != root_pid:
                     # MaaFramework's agent uses the same native log. Only an
                     # observed Job-owned installation agent may write alongside
                     # the root; its initialization/callbacks cannot prove the
@@ -317,8 +344,16 @@ def observe(cursor, exit_code, root_pid, owned):
                         raise ValueError('MaaFramework agent log predates owned process')
                     auxiliary_writers[writer['pid']] = writer
                     continue
-                (frames if path.name.startswith('maafw') else gui).append(line)
-        result = evaluate(frames, gui, exit_code, root_pid, cursor.instance)
+                if native:
+                    # The head of each native file is a rotation boundary: the
+                    # init marker legitimately reappears there and only there.
+                    if first_native_line:
+                        file_starts.add(len(frames))
+                        first_native_line = False
+                    frames.append(line)
+                else:
+                    gui.append(line)
+        result = evaluate(frames, gui, exit_code, root_pid, cursor.instance, file_starts)
         result['auxiliary_log_writers'] = list(auxiliary_writers.values())
         return result
     except (OSError, ValueError, UnicodeError, TypeError) as exc:
