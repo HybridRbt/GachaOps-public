@@ -9,8 +9,7 @@ behavioral regression fails fast instead of hanging on a modal dialog.
 The desktop.launch paths live in DesktopLaunchTests, skipped wherever the
 optional Qt stack is absent (Linux/macOS CI installs no desktop
 dependencies) — the same gate the rest of the desktop suite uses. The
-pure guard and matching tests stay in WindowGuardTests and run on every
-platform.
+pure guard tests stay in WindowGuardTests and run on every platform.
 """
 import ctypes
 import hashlib
@@ -445,7 +444,7 @@ class DesktopLaunchTests(unittest.TestCase):
                  patch.object(QApplication, 'exec', return_value=0), \
                  patch('sys.argv', ['desktop-test', '--handoff', str(handoff)]):
                 # A timed-out handoff exits with its own non-zero code, so
-                # scripts can tell it apart from a successful activation.
+                # scripts can tell it apart from a successful handoff.
                 self.assertEqual(desktop.main(), 3)
             self.assertEqual(len(boxes), 1)
             # No window, no gate: the timed-out handoff wrote nothing.
@@ -471,8 +470,8 @@ class DesktopLaunchTests(unittest.TestCase):
             def probe_at_box_time(*args, **kwargs):
                 # The critical box is up only after the guard is gone: a
                 # fresh process must be able to take the name right now,
-                # or relaunching while the old box lingers would just front
-                # that stale box. A child cannot mask via reentrancy.
+                # or relaunching while the old box lingers would be told
+                # a window already runs. A child cannot mask via reentrancy.
                 child, held = hold_in_child(name, '0')
                 self.assertEqual(held, 'HELD')
                 stop_child(child)
@@ -562,7 +561,7 @@ class DesktopLaunchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             # Layout previews have the same exemption as smoke runs: a
-            # held guard must not block them or front the user's window.
+            # held guard must not block them.
             child, held = hold_in_child(name, '30')
             self.assertEqual(held, 'HELD')
             self.addCleanup(stop_child, child)

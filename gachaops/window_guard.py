@@ -32,10 +32,6 @@ GUARD_NAME = 'GachaOps.Window.v1'
 # the guard to be released instead of refusing the takeover.
 HANDOFF_WAIT_SECONDS = 10.0
 POLL_INTERVAL_SECONDS = 0.2
-# A just-acquired guard may belong to a window that has not appeared yet
-# (double-clicking twice in quick succession); wait on the same scale as
-# the elevation handoff before telling the user to switch manually, and
-# stay silent while waiting.
 
 
 def posix_lock_path(name):

@@ -2526,7 +2526,8 @@ def main():
         except (OSError, ValueError) as error:
             # The user may fix the problem and relaunch while this box is
             # still up: release the guard before showing it, so the fresh
-            # launch takes over instead of fronting this stale box.
+            # launch takes over instead of being told a window already
+            # runs.
             if guard is not None:
                 guard.release()
                 guard = None
