@@ -1549,6 +1549,7 @@ def main():
             while self.checklist.count():
                 item = self.checklist.takeAt(0)
                 if item.widget(): item.widget().deleteLater()
+            self.check_progress_hint = None
             warnings, passes = [], []
             elevated = elevation_report().get('elevated')
             if self.recovery_locked():
@@ -1593,8 +1594,10 @@ def main():
                 if ready:
                     passes.insert(0, (f"已就绪：{'、'.join(NAMES.get(r['id'], r['id']) for r in ready)}", None))
             if self.busy_check():
-                hint = QLabel('正在检查…'); hint.setStyleSheet('color: #94a3b8;')
+                self.check_progress_hint = hint = QLabel('正在检查…')
+                hint.setStyleSheet('color: #94a3b8;')
                 self.checklist.addWidget(hint)
+                self.refresh_check_progress()
                 return
             if warnings:
                 self.check_collapsed = False
@@ -2126,10 +2129,42 @@ def main():
             except (OSError, ValueError, KeyError):
                 return None
 
+        def refresh_check_progress(self):
+            # Live check progress (issue #28): the worker records start
+            # events in the session's check-progress.jsonl; the poll keeps
+            # this line current so the user sees which assistant is being
+            # checked and for how long instead of a static placeholder.
+            # Display only — nothing here changes what the check verifies.
+            label = getattr(self, 'check_progress_hint', None)
+            if label is None:
+                return
+            text = '正在检查…'
+            if self.session is not None:
+                from datetime import datetime
+                try:
+                    events = [json.loads(line) for line
+                              in (self.session / 'check-progress.jsonl')
+                              .read_text(encoding='utf-8').splitlines() if line.strip()]
+                except (OSError, ValueError):
+                    events = []
+                starts = [e for e in events if isinstance(e, dict) and e.get('event') == 'start']
+                if starts:
+                    latest = starts[-1]
+                    name = NAMES.get(latest.get('id'), latest.get('id') or '')
+                    try:
+                        elapsed = int(max(0, time.time()
+                                          - datetime.fromisoformat(latest['utc']).timestamp()))
+                        text = f'正在检查：{name}（已用 {elapsed} 秒）'
+                    except (KeyError, ValueError):
+                        pass
+            label.setText(text)
+
         def poll(self):
             if not self.busy(): self.refresh_controls()
             if self.session is None: return
             try:
+                if self.action == 'check-assistants':
+                    self.refresh_check_progress()
                 if self.action == 'run-assistants':
                     self.poll_log()
                 summaries = list(self.session.glob('assistants-*/summary.json'))
@@ -2462,6 +2497,10 @@ def main():
             except (OSError, ValueError, KeyError):
                 self.set_problems([{'name': '本轮', 'summary': '结果无法读取',
                                     'detail': '请查看日志'}])
+                # The checklist still holds the live "checking" line from the
+                # worker that just exited; rebuild it so a failed check does
+                # not leave a stale progress row behind.
+                self.refresh_checklist()
             if self.action in {'check-assistants', 'recover-assistants'} and self.check_origin is not None:
                 self.session, self.summary_path = self.check_origin
                 self.check_origin = None
@@ -2495,7 +2534,7 @@ def main():
     # the startup gate inside Window(), so a refused relaunch never reads
     # or writes data, and held until this process exits. Automation skips
     # it: --smoke-test drives its own window and quits, and layout previews
-    # must not front the user's window. Elevation handoffs (--handoff,
+    # never take the guard. Elevation handoffs (--handoff,
     # --recover) wait — bounded — for the retiring window to release.
     preview_factory = globals().get('PREVIEW_FACTORY')
     automated = '--smoke-test' in sys.argv or preview_factory is not None
@@ -2511,11 +2550,14 @@ def main():
                     '等待上一个 GachaOps 窗口退出时超时，管理员窗口未打开。'
                     '请先手动关闭已打开的 GachaOps 窗口，再重新以管理员身份启动。')
                 return 3
-            if not window_guard.activate_existing_window():
-                QMessageBox.information(None, 'GachaOps 已在运行',
-                    '本机已有一个 GachaOps 窗口在运行。如果没看到它，请从任务栏切换过去'
-                    '（它可能在另一个登录会话里，或正在退出）；同一台机器同时只允许一个 '
-                    'GachaOps 窗口。')
+            # Maintainer decision (issue #32): the running window is never
+            # touched — no restore, no foreground, no taskbar flash. Fronting
+            # it could steal the foreground from the game while a task runs,
+            # and a single predictable behavior beats guessing the window's
+            # state. Say so, leave the window exactly as it is, exit 0.
+            QMessageBox.information(None, 'GachaOps 已在运行',
+                '本机已有一个 GachaOps 窗口在运行，所以不再启动。'
+                '请从任务栏切换到它；同一台机器同时只允许一个 GachaOps 窗口。')
             return 0
     try:
         try:
@@ -2523,7 +2565,8 @@ def main():
         except (OSError, ValueError) as error:
             # The user may fix the problem and relaunch while this box is
             # still up: release the guard before showing it, so the fresh
-            # launch takes over instead of fronting this stale box.
+            # launch takes over instead of being told a window already
+            # runs.
             if guard is not None:
                 guard.release()
                 guard = None

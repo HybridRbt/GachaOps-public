@@ -3,7 +3,9 @@ import ast
 import json
 import math
 import os
+from datetime import datetime, timezone
 from pathlib import Path
+import time
 import uuid
 
 from .planner import ConfigError
@@ -181,19 +183,78 @@ def _with_build_diagnostics(entry, error):
     return entry
 
 
-def check_assistants(data):
-    rows = []
+def _utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class CheckProgressWriter:
+    """Append check progress events as JSON lines for live display and as
+    the check log (issue #28). The file lives in the session directory, so
+    the worker's stdout stays exactly the report the GUI parses."""
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def __call__(self, event):
+        with self.path.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(event, ensure_ascii=False) + '\n')
+
+
+def check_assistants(data, progress=None):
+    """Check every enabled assistant without launching anything.
+
+    progress optionally receives UTC-stamped start/done event dicts so a
+    caller can show which assistant is being checked and for how long; it
+    never changes what is checked, how it is hashed or what blocks, and a
+    progress channel that fails with OSError is ignored rather than voiding
+    the check. The report records per-assistant and total durations with
+    UTC timestamps. Checked rows keep their verified installation stamp but
+    no longer repeat the top-level native launch metadata next to the
+    verified-equal copy inside the stamp: the report used to serialize the
+    whole hashed file list twice. Run-path descriptors keep both, untouched.
+    """
+    started = time.monotonic()
+    started_utc = _utc_now()
+    rows, timings = [], []
     for row in data['assistants']:
         if not row.get('enabled', True):
             rows.append(disabled_entry(row))
+            timings.append({'id': row['id'], 'seconds': 0.0})
             continue
+        began = time.monotonic()
+        if progress is not None:
+            try:
+                progress({'event': 'start', 'id': row['id'], 'utc': _utc_now()})
+            except OSError:
+                pass  # display-only side channel; a failing one never voids the check
         try:
             current = prepare_assistant(row)
-            rows.append(dict(current, id=row['id'], status='blocked' if current['blockers'] else 'ready'))
+            row_out = dict(current, id=row['id'], status='blocked' if current['blockers'] else 'ready')
         except (OSError, ValueError, SyntaxError, KeyError, TypeError, StopIteration) as exc:
-            rows.append(_with_build_diagnostics(
-                {'id': row['id'], 'status': 'blocked', 'error': str(exc)}, exc))
-    return {'schema_version': 1, 'mode': 'check_only', 'game_execution': False, 'assistants': rows}
+            row_out = _with_build_diagnostics(
+                {'id': row['id'], 'status': 'blocked', 'error': str(exc)}, exc)
+        stamp = row_out.get('installation_stamp')
+        # The stamped metadata is the copy capture_installation_stamp
+        # recomputed and verified equal to the descriptor's own; the
+        # top-level duplicate carried no extra evidence, only size.
+        if (row_out.get('native_launch_metadata') is not None
+                and isinstance(stamp, dict)
+                and stamp.get('native_launch_metadata') is not None):
+            row_out = {key: value for key, value in row_out.items()
+                       if key != 'native_launch_metadata'}
+        rows.append(row_out)
+        seconds = time.monotonic() - began
+        timings.append({'id': row['id'], 'seconds': round(seconds, 3)})
+        if progress is not None:
+            try:
+                progress({'event': 'done', 'id': row['id'],
+                          'seconds': round(seconds, 3), 'utc': _utc_now()})
+            except OSError:
+                pass
+    return {'schema_version': 1, 'mode': 'check_only', 'game_execution': False, 'assistants': rows,
+            'timing': {'started_utc': started_utc, 'finished_utc': _utc_now(),
+                       'total_seconds': round(time.monotonic() - started, 3),
+                       'assistants': timings}}
 
 
 def windows_available():
