@@ -13,7 +13,7 @@ from .ok_adapter import prepare, verify_manifest
 from .probe import probe_runtime
 from .recovery import read_state, save, RecoveryRequired
 from .ok_trial import execute_trial
-from .assistants import load_assistants, check_assistants, run_assistants
+from .assistants import load_assistants, check_assistants, run_assistants, CheckProgressWriter
 from .app_paths import state_directory, workspace_root, preview_migration, migrate_data
 
 
@@ -49,6 +49,7 @@ def main():
         state = state_directory(args.data_root) if args.data_root is not None else state_directory()
         if args.action == 'migration-preview' and args.output is None:
             raise ConfigError('migration-preview requires explicit --output outside the migration source and target')
+        explicit_output = args.output is not None
         if args.output is None:
             args.output = str(state.parent / 'runs')
         if args.action in {'migration-preview', 'migrate-data'}:
@@ -82,7 +83,17 @@ def main():
                 raise ConfigError("--config required for assistants")
             data = load_assistants(args.config)
             if args.action == "check-assistants":
-                report = check_assistants(data)
+                # Progress events only go to an explicitly requested output
+                # directory: the README's bare `check-assistants` usage stays
+                # read-only and never creates files in the user's data
+                # directory. The GUI always passes its own session directory.
+                progress = None
+                if explicit_output:
+                    try:
+                        progress = CheckProgressWriter(Path(args.output) / 'check-progress.jsonl')
+                    except OSError:
+                        progress = None  # the check itself still runs and reports
+                report = check_assistants(data, progress=progress)
                 print(json.dumps(report, ensure_ascii=False, indent=2))
                 return 2 if any(r['status'] == 'blocked' for r in report['assistants']) else 0
             cancel = Path(args.cancel_file) if args.cancel_file else None
