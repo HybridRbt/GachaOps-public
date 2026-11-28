@@ -1,7 +1,7 @@
 """Synthetic MXU installations and owned-process logs; never run native apps."""
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import importlib
 import importlib.util
@@ -757,3 +757,82 @@ class MxuCompletionTests(unittest.TestCase):
                 self.assertEqual(self.observe()['status'], 'completion_unconfirmed')
                 self.write_cycle(frames, gui)
                 self.assertEqual(self.observe()['status'], 'completion_unconfirmed')
+
+    # --- live-log line shapes (issue #31): sanitized to the row formats the
+    # reviewed v2.8.8 build actually writes on a real machine, where every
+    # run carries a [MAA]-tagged submission duplicate, TRC-level agent
+    # client tasker events, and a fresh init marker per rotated framework
+    # log. Values are synthetic; only the row grammar mirrors the real log.
+
+    def sink_event(self, status, task_id, pid=123, offset_ms=0):
+        timestamp = (datetime.now() + timedelta(milliseconds=offset_ms)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+        details = json.dumps({'entry': 'fixture-task-%d' % task_id,
+                              'hash': '0' * 16, 'task_id': task_id,
+                              'uuid': '0000000000ABCDEF'})
+        return (f'[{timestamp}][TRC][Px{pid}][Tx1][AgentClient.cpp][L2893]'
+                f'[MaaNS::AgentNS::ClientNS::AgentClient::tasker_event_sink] '
+                f'[handle=true] [message=Tasker.Task.{status}] '
+                f'[details_json={details}] [trans_arg=true] ')
+
+    def maa_submit(self, task_ids, offset_ms=0):
+        timestamp = (datetime.now() + timedelta(milliseconds=offset_ms)).strftime('%Y-%m-%d %H:%M:%S')
+        return f'{timestamp} INFO  [MAA] 任务已提交, taskIds: {json.dumps(task_ids)}'
+
+    def test_maa_tagged_submission_and_trc_sink_callbacks_are_recognized(self):
+        # The GUI writes every submission twice ([MAA] then [Task], same
+        # fact), and the framework logs each callback at INF with the
+        # dispatcher form and at TRC with the agent client sink form. The
+        # judgment keys on the [Task] line and counts each event once.
+        frames, gui, frame, event = self.cycle()
+        gui.append(self.maa_submit([1, 2]))
+        for task_id in (1, 2):
+            frames.append(self.sink_event('Starting', task_id))
+            frames.append(self.sink_event('Succeeded', task_id))
+        self.write_cycle(frames, gui)
+        result = self.observe()
+        self.assertEqual(result['status'], 'success')
+        self.assertEqual(result['submitted_batches'], [[1, 2]])
+        self.assertEqual(sorted(result['task_statuses']), ['1', '2'])
+
+    def test_terminal_event_recorded_in_both_log_forms_counts_once(self):
+        # The same terminal callback from the same root process appears in
+        # both the dispatcher and the agent client sink rows: one event.
+        # The identical row twice within ONE form stays a duplicate.
+        frames, gui, frame, event = self.cycle()
+        frames.append(self.sink_event('Starting', 1))
+        frames.append(self.sink_event('Succeeded', 1))
+        self.write_cycle(frames, gui)
+        self.assertEqual(self.observe()['status'], 'success')
+
+    def test_conflicting_or_same_form_repeated_terminals_stay_unconfirmed(self):
+        frames, gui, frame, event = self.cycle()
+        frames.append(self.sink_event('Starting', 1))
+        frames.append(self.sink_event('Failed', 1))
+        frames.append(event('Succeeded', 1))
+        self.write_cycle(frames, gui)
+        self.assertEqual(self.observe()['status'], 'completion_unconfirmed')
+        self.fresh_cursor()
+        frames, gui, _, event = self.cycle()
+        frames.append(event('Failed', 2))
+        self.write_cycle(frames, gui)
+        self.assertEqual(self.observe()['status'], 'completion_unconfirmed')
+
+    def test_rotation_rewrites_of_the_init_marker_are_not_ambiguous(self):
+        # The root process writes a fresh init marker at every framework
+        # log rotation (three markers in one run on a real machine); only
+        # a marker whose timestamp runs backwards against the sequence is
+        # a real re-initialization and must stay blocked.
+        frames, gui, frame, event = self.cycle()
+        later = (datetime.now() + timedelta(milliseconds=300)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+        frames.append(f'[{later}][DBG][Px123][Tx1][Logger] MAA Process Start')
+        frames.append(self.sink_event('Succeeded', 1, offset_ms=600))
+        self.write_cycle(frames, gui)
+        self.assertEqual(self.observe()['status'], 'success')
+        # Backwards init marker: a genuine re-initialization, still refused.
+        self.fresh_cursor()
+        backwards = (datetime.now() - timedelta(milliseconds=900)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+        frames.append(f'[{backwards}][DBG][Px123][Tx1][Logger] MAA Process Start')
+        frames.append(self.sink_event('Failed', 1, offset_ms=600))
+        self.write_cycle(frames, gui)
+        result = self.observe()
+        self.assertEqual(result['status'], 'completion_unconfirmed')

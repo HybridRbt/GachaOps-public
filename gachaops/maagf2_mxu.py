@@ -564,10 +564,10 @@ def _read_events(cursor, root_pid, agents, root_created):
                 if not lower <= stamp <= upper:
                     raise ValueError('MXU log predates this run or has an unknown future timestamp')
                 if native and 'Tasker.Task.' in line:
-                    callback = maaend.EVENT.search(line)
+                    callback = maaend.task_event(line)
                     if callback is None or line.count('Tasker.Task.') != 1:
                         raise ValueError('MXU Tasker callback is unsupported or malformed')
-                    details = json.loads(callback[2])
+                    _, details, _ = callback
                     if (not isinstance(details, dict) or type(details.get('task_id')) is not int
                             or details['task_id'] <= 0 or not isinstance(details.get('entry'), str)
                             or not details['entry']):
@@ -616,9 +616,6 @@ def observe(cursor, exit_code, root_pid, owned):
                 raise ValueError('MXU agent process identity is ambiguous')
             agents[record['pid']] = record
         frames, gui, auxiliary = _read_events(cursor, root_pid, agents, created)
-        starts = sum('[Logger] MAA Process Start' in line for line in frames)
-        if starts > 1:
-            raise ValueError('MXU root initialization is ambiguous')
         result = maaend.evaluate(frames, gui, exit_code, root_pid, cursor.instance)
         result['auxiliary_log_writers'] = list(auxiliary.values())
         return result

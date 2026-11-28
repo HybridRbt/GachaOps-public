@@ -172,12 +172,38 @@ def bind_execution(current, directory):
 
 
 FRAME = re.compile(r'^\[(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\]\[\w+\]\[Px(?P<pid>\d+)\].*')
-GUI = re.compile(r'^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \w+\s+\[(?:Task|App)\] (?P<message>.*)$')
+# The GUI log tags its rows [Task], [App], [MAA] and [Config]; only Task
+# rows carry the submission and completion markers the judgment reads.
+GUI = re.compile(r'^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \w+\s+\[(?:Task|App|MAA)\] (?P<message>.*)$')
 EVENT = re.compile(r'\[msg=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details=(\{.*\})\]\s*$')
+# The same tasker events surface twice per run on real machines (issue
+# #31): the framework dispatcher logs them at INF in the [msg=…]
+# [details=…] form and the agent client sink logs them at TRC in the
+# [message=…] [details_json=…] form.
+EVENT_SINK = re.compile(r'\[message=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details_json=(\{.*\})\]')
+
+
+def task_event(line):
+    """(event, details, form) from either tasker callback row, else None."""
+    match = EVENT.search(line)
+    form = 'dispatcher'
+    if match is None:
+        match = EVENT_SINK.search(line)
+        form = 'agent_sink'
+    if match is None:
+        return None
+    try:
+        details = json.loads(match[2])
+    except ValueError:
+        return None
+    if not isinstance(details, dict):
+        return None
+    return match[1], details, form
 
 
 def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
     initialized = False
+    init_stamps = []
     submitted, statuses, entries, starts = [], {}, {}, set()
     quit_seen = False
     for line in frame_lines:
@@ -188,18 +214,25 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
             raise ValueError('MaaFramework log writer is not owned root')
         if '[Logger] MAA Process Start' in line:
             initialized = True
-        callback = EVENT.search(line)
+            init_stamps.append(datetime.strptime(
+                event['time'], '%Y-%m-%d %H:%M:%S.%f').timestamp())
+        callback = task_event(line)
         if callback:
-            details = json.loads(callback[2])
+            event_name, details, form = callback
             task_id = details.get('task_id')
             if type(task_id) is not int or task_id <= 0:
                 raise ValueError('invalid Maa task identity')
-            if callback[1] == 'Starting':
+            if event_name == 'Starting':
                 starts.add(task_id)
             else:
-                if task_id in statuses:
-                    raise ValueError('duplicate Maa task terminal callback')
-                statuses[task_id] = callback[1]
+                seen = statuses.get(task_id)
+                if seen is not None:
+                    if seen[0] != event_name or seen[1] == form:
+                        raise ValueError('duplicate Maa task terminal callback')
+                    # The same terminal event recorded once per log form
+                    # (dispatcher row and agent sink row): one event.
+                    continue
+                statuses[task_id] = (event_name, form)
                 entries[task_id] = details.get('entry', str(task_id))
     for line in gui_lines:
         event = GUI.fullmatch(line)
@@ -214,11 +247,17 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
             submitted.append(ids)
         if message == '自动执行任务完成，关闭自身':
             quit_seen = True
+    # The root process rewrites the init marker at every framework log
+    # rotation (same process, same file sequence, timestamps marching
+    # forward) — that is not a re-initialization. Only a marker that runs
+    # backwards against the sequence is one, and stays ambiguous.
+    if any(later < earlier for earlier, later in zip(init_stamps, init_stamps[1:])):
+        raise ValueError('MaaFramework root initialization is ambiguous')
     # Started task IDs must equal the single submitted batch: an extra Starting
     # without a terminal callback is unfinished work, never confirmed success.
     complete = (initialized and len(submitted) == 1 and set(submitted[0]) == set(statuses)
                 and starts == set(submitted[0]) and quit_seen)
-    failed = [entries[i] for i, status in statuses.items() if status == 'Failed']
+    failed = [entries[i] for i, (status, _) in statuses.items() if status == 'Failed']
     status = 'completion_unconfirmed'
     if initialized and exit_code is not None and exit_code != 0:
         status = 'failed'
@@ -226,7 +265,7 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
         status = 'partial_failure' if failed else 'success'
     return {'status': status, 'exit_code': exit_code, 'writer_verified': initialized,
             'instance_name': instance, 'submitted_batches': submitted,
-            'task_statuses': {str(k): v for k, v in statuses.items()},
+            'task_statuses': {str(k): v[0] for k, v in statuses.items()},
             'failed_applications': failed, 'native_quit_seen': quit_seen}
 
 
