@@ -51,15 +51,50 @@ class ResultDetailsTests(unittest.TestCase):
         observed = {'id': 'endfield', 'status': 'partial_failure',
                     'completion': {'status': 'completion_unconfirmed', 'cause_observed': True,
                                    'reason': '任务 CombatSimulations（编号 1）已结束：被助手中止；'
-                                             '16 个任务没有启动（编号 2、3）'}}
+                                             '16 个任务没有观察到开始回调（编号 2、3）'}}
         text = details_for(observed)['text']
         self.assertIn('被助手中止', text)
-        self.assertIn('16 个任务没有启动', text)
+        self.assertIn('16 个任务没有观察到开始回调', text)
         self.assertNotIn('具体原因未确认', text)
         token = {'id': 'endfield', 'status': 'ownership_or_cleanup_unconfirmed',
                  'reason': 'game_job_inheritance_unconfirmed',
                  'completion': {'status': 'completion_unconfirmed'}}
         self.assertIn('具体原因未确认', details_for(token)['text'])
+
+    def test_completed_batch_with_cancelled_task_names_it_in_details(self):
+        # End to end from the judgment (issue #30): a fully finished batch
+        # whose first task the assistant force-stopped reads as
+        # partial_failure, and the details text names that task under its
+        # own heading — not only failures and unconfirmed reasons.
+        from gachaops import maaend
+        from datetime import datetime
+        import json as _json
+
+        def frame(message, pid=123):
+            stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+            return f'[{stamp}][INF][Px{pid}][Tx1]{message}'
+
+        def terminal(kind, identity, reason=None):
+            payload = {'task_id': identity, 'entry': f'task-{identity}'}
+            if reason:
+                payload['reason'] = reason
+            return frame('[Utils/EventDispatcher.hpp][L65][notify] !!!OnEventNotify!!! [handle=true] '
+                         f'[msg=Tasker.Task.{kind}] [details=' + _json.dumps(payload) + ']')
+
+        stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        frames = [frame('[Logger] MAA Process Start'),
+                  terminal('Starting', 1), terminal('Succeeded', 1, reason='cancelled'),
+                  terminal('Starting', 2), terminal('Succeeded', 2)]
+        gui = [f'{stamp} INFO  [Task] 实例 全套日常: 任务已提交, task_ids: [1,2]',
+               f'{stamp} INFO  [App] 自动执行任务完成，关闭自身']
+        completion = maaend.evaluate(frames, gui, 0, 123, '全套日常')
+        self.assertEqual(completion['status'], 'partial_failure')
+        self.assertEqual(completion['aborted_applications'], ['task-1'])
+        text = details_for({'id': 'endfield', 'status': completion['status'],
+                            'completion': completion})['text']
+        self.assertIn('被助手中止的任务：', text)
+        self.assertIn('task-1', text)
+        self.assertNotIn('具体原因未确认', text)
 
     def test_known_errors_and_success_do_not_offer_speculative_checks(self):
         for result in [

@@ -56,6 +56,11 @@ def details_for(result, summary_path=None):
     failed = completion.get('failed_applications') or []
     if failed:
         lines += ['', '未完成任务：', *[f'• {task}' for task in failed]]
+    aborted = completion.get('aborted_applications') or []
+    if aborted:
+        # Tasks the assistant force-stopped (issue #30): they are neither
+        # failures nor successes, and the user must see them by name.
+        lines += ['', '被助手中止的任务：', *[f'• {task}' for task in aborted]]
     if completion.get('daily_training_incomplete'):
         lines += ['', '每日实训未完成' + (
             f'（最后记录分数 {completion["daily_training_score"]}）'
@@ -79,7 +84,12 @@ def details_for(result, summary_path=None):
     # A reason marked cause_observed was derived from the run's own callbacks
     # (issue #30): it names the concrete cause, so the canned speculation
     # block must not dilute it. Bare technical tokens keep today's behavior.
-    known_cause = bool(reason) and completion.get('cause_observed') is True
+    # A named aborted task is itself a verified cause: the assistant's own
+    # callback said it force-stopped that task, so the speculative block
+    # must not dilute it (the same courtesy plain unexplained failures
+    # deliberately do not get).
+    known_cause = ((bool(reason) and completion.get('cause_observed') is True)
+                   or bool(aborted))
     unknown_cause = unsuccessful and (result.get('cause_unknown') is True or (
         not messages and not known_cause and (
             not reason or completion.get('status') == 'completion_unconfirmed')))

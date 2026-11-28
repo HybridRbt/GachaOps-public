@@ -178,37 +178,63 @@ EVENT = re.compile(r'\[msg=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details
 TERMINAL_TEXT = {'Succeeded': '成功', 'Failed': '失败', 'Cancelled': '被助手中止'}
 
 
-def _unconfirmed_reason(submitted, statuses, entries, starts, quit_seen):
+def _unconfirmed_reason(initialized, submitted, statuses, entries, starts,
+                        quit_seen, exit_code):
     """Concrete, callback-derived cause for a completion-unconfirmed round.
 
-    Names which submitted tasks finished and how, which never started and
-    which started without a terminal callback. Returns None when nothing
-    was observed beyond the bare submission.
+    Enumerates every evidence gap that keeps the round unconfirmed — the
+    wording describes observed evidence, never assistant intent: which
+    submitted tasks finished and how, which lack start or terminal
+    callbacks, callbacks outside the batch, and missing init marker, quit
+    marker or exit code. Every condition that fails `complete` (or the
+    exit code) appears here, so the reason always explains why the round
+    is unconfirmed; None is impossible for a round judged unconfirmed
+    through this helper's inputs.
     """
-    if len(submitted) != 1:
-        return None
     parts = []
-    for task_id in submitted[0]:
-        if task_id not in statuses:
-            continue
-        state = TERMINAL_TEXT.get(statuses[task_id], statuses[task_id])
-        entry = entries[task_id]
-        if entry == str(task_id):
-            parts.append(f'任务（编号 {task_id}）已结束：{state}')
-        else:
-            parts.append(f'任务 {entry}（编号 {task_id}）已结束：{state}')
-    never_started = [i for i in submitted[0] if i not in statuses and i not in starts]
-    unfinished = [i for i in submitted[0] if i not in statuses and i in starts]
-    if never_started:
-        parts.append(f'{len(never_started)} 个任务没有启动（编号 '
-                     + '、'.join(map(str, never_started)) + '）')
-    if unfinished:
-        parts.append(f'{len(unfinished)} 个任务已开始但未收到结束回调（编号 '
-                     + '、'.join(map(str, unfinished)) + '）')
-    if not parts:
-        return None
+    if not initialized:
+        parts.append('未观察到框架初始化标记')
+    if not submitted:
+        parts.append('未观察到任务提交名单')
+    elif len(submitted) > 1:
+        parts.append(f'观察到 {len(submitted)} 次任务提交名单')
+    else:
+        batch = set(submitted[0])
+        for task_id in submitted[0]:
+            if task_id not in statuses:
+                continue
+            state = TERMINAL_TEXT.get(statuses[task_id], statuses[task_id])
+            entry = entries[task_id]
+            if entry == str(task_id):
+                parts.append(f'任务（编号 {task_id}）已结束：{state}')
+            else:
+                parts.append(f'任务 {entry}（编号 {task_id}）已结束：{state}')
+        never_started = sorted(i for i in batch if i not in statuses and i not in starts)
+        unfinished = sorted(i for i in batch if i not in statuses and i in starts)
+        ended_without_start = sorted(i for i in batch if i in statuses and i not in starts)
+        outside_starts = sorted(starts - batch)
+        outside_terminals = sorted(set(statuses) - batch)
+        if never_started:
+            parts.append(f'{len(never_started)} 个任务没有观察到开始回调（编号 '
+                         + '、'.join(map(str, never_started)) + '）')
+        if unfinished:
+            parts.append(f'{len(unfinished)} 个任务已开始但未收到结束回调（编号 '
+                         + '、'.join(map(str, unfinished)) + '）')
+        if ended_without_start:
+            parts.append(f'{len(ended_without_start)} 个任务已结束但没有观察到开始回调（编号 '
+                         + '、'.join(map(str, ended_without_start)) + '）')
+        if outside_starts:
+            parts.append('名单之外观察到开始回调（编号 '
+                         + '、'.join(map(str, outside_starts)) + '）')
+        if outside_terminals:
+            parts.append('名单之外观察到结束回调（编号 '
+                         + '、'.join(map(str, outside_terminals)) + '）')
     if not quit_seen:
         parts.append('未观察到助手退出标记')
+    if exit_code is None:
+        parts.append('未观察到进程退出码')
+    if not parts:
+        return None
     return '；'.join(parts)
 
 
@@ -273,10 +299,12 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
               'failed_applications': failed, 'aborted_applications': aborted,
               'native_quit_seen': quit_seen}
     if status == 'completion_unconfirmed':
-        reason = _unconfirmed_reason(submitted, statuses, entries, starts, quit_seen)
+        reason = _unconfirmed_reason(initialized, submitted, statuses, entries,
+                                     starts, quit_seen, exit_code)
         if reason:
-            # The cause was observed in the callbacks themselves, so the UI
-            # may show this text instead of the canned unknown-cause block.
+            # The reason enumerates every evidence gap that keeps this
+            # round unconfirmed, so the UI may show this text instead of
+            # the canned unknown-cause block.
             result['reason'] = reason
             result['cause_observed'] = True
     return result

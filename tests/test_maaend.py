@@ -60,7 +60,7 @@ class MaaEndTests(unittest.TestCase):
         self.assertTrue(result['cause_observed'])
         self.assertIn('CombatSimulations', result['reason'])
         self.assertIn('被助手中止', result['reason'])
-        self.assertIn('16 个任务没有启动', result['reason'])
+        self.assertIn('16 个任务没有观察到开始回调', result['reason'])
 
     def test_cancelled_task_in_finished_batch_is_partial_failure(self):
         frames = [frame('[Logger] MAA Process Start'), event('Starting', 1),
@@ -193,3 +193,33 @@ class MaaEndTests(unittest.TestCase):
             # An agent initialization cannot establish root initialization.
             native.write_text('\n'.join(frames[1:] + shared) + '\n', encoding='utf-8')
             self.assertEqual(maaend.observe(cursor, 0, 123, [owner, agent])['status'], 'completion_unconfirmed')
+
+    def test_unconfirmed_reason_covers_every_evidence_gap(self):
+        # Whatever makes the round unconfirmed must appear in the reason:
+        # the review round showed the flag set while the reason named only
+        # the successes, hiding the canned guidance without explaining
+        # anything.
+        frames, logs = cycle()
+        # A terminal without its Starting callback: the reviewer's case.
+        gap = [f for f in frames if not (f'[details=' in f and 'Task.Starting' in f
+                                         and '"task_id": 1' in f)]
+        result = maaend.evaluate(gap, logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('1 个任务已结束但没有观察到开始回调（编号 1）', result['reason'])
+        self.assertTrue(result['cause_observed'])
+        # No framework initialization marker at all.
+        result = maaend.evaluate(frames[1:], logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('未观察到框架初始化标记', result['reason'])
+        self.assertTrue(result['cause_observed'])
+        # Callbacks outside the submitted batch are part of the cause.
+        result = maaend.evaluate(frames + [event('Starting', 3)], logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('名单之外观察到开始回调（编号 3）', result['reason'])
+        result = maaend.evaluate(frames + [event('Succeeded', 99)], logs, 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('名单之外观察到结束回调（编号 99）', result['reason'])
+        # A missing exit code is named too.
+        result = maaend.evaluate(frames, logs, None, 123, '全套日常')
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('未观察到进程退出码', result['reason'])
