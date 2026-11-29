@@ -172,7 +172,28 @@ def bind_execution(current, directory):
 
 
 FRAME = re.compile(r'^\[(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\]\[\w+\]\[Px(?P<pid>\d+)\].*')
-GUI = re.compile(r'^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \w+\s+\[(?:Task|App)\] (?P<message>.*)$')
+# The GUI log tags its rows [Task], [App], [MAA] and [Config]. The
+# submitted batch is read only from [Task] rows — the completion marker
+# arrives on [App] rows, and a submission payload on any other tag is not
+# a batch (the GUI's own [MAA] duplicates spell their field differently
+# and must stay inert). A log whose submission rows carry only [App] (or
+# another) tag therefore has no batch and reads as completion-
+# unconfirmed.
+GUI = re.compile(r'^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \w+\s+\[(?P<tag>Task|App|MAA)\] (?P<message>.*)$')
+# The tasker event marker, recognized first: whichever logging site wrote
+# the row, a row that carries it is a callback row. The same events
+# surface several times per run on real machines (issue #31) — the
+# framework dispatcher logs them at INF in the [msg=…] [details=…] form
+# and each in-process agent client logs them at TRC in the [message=…]
+# [details_json=…] form. Whatever decorations follow the details on a
+# row are not part of this contract.
+EVENT_MARKER = re.compile(r'\[(?:msg|message)=Tasker\.Task\.(Starting|Succeeded|Failed)\]')
+EVENT_DISPATCHER = re.compile(r'\[msg=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details=')
+EVENT_SINK = re.compile(r'\[message=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details_json=')
+_JSON_DECODER = json.JSONDecoder()
+# The braced dispatcher form only. maagf2's older judgment reads it
+# directly and keeps its own skip-vs-block semantics; task_event above is
+# the strict recognizer the MaaEnd/MXU judgments use.
 EVENT = re.compile(r'\[msg=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details=(\{.*\})\]\s*$')
 # Terminal states in user-facing wording for the unconfirmed-reason text.
 TERMINAL_TEXT = {'Succeeded': '成功', 'Failed': '失败', 'Cancelled': '被助手中止'}
@@ -238,35 +259,142 @@ def _unconfirmed_reason(initialized, submitted, statuses, entries, starts,
     return '；'.join(parts)
 
 
-def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
+def task_event(line):
+    """(event, details, form) from either tasker callback row, else None.
+
+    The event marker is recognized first; a row that carries it but whose
+    details cannot be read — no details envelope at all, a payload that
+    is not JSON, or JSON that is not an object (an empty list, a null) —
+    is corruption of critical evidence, never "not a callback": raise so
+    the round reads as unconfirmed with that reason instead of silently
+    skipping the row. Only a row without the marker is not a callback.
+
+    The payload is located by decoding JSON from the envelope's end
+    (raw_decode), so strings containing ']', arrays, nested objects and
+    escapes run to their true end. The payload must start immediately
+    after 'details=' / 'details_json=' — raw_decode does not skip
+    whitespace, and observed rows carry the brace tight against the
+    equals sign, so a spaced payload reads as unreadable. The closing
+    envelope ']' must follow the payload; the dispatcher form allows
+    nothing after it (trailing whitespace excepted), the sink form may
+    carry trailing decorations.
+    """
+    if EVENT_MARKER.search(line) is None:
+        return None
+    match = EVENT_DISPATCHER.search(line)
+    if match is None:
+        match = EVENT_SINK.search(line)
+    if match is None:
+        raise ValueError('unreadable Maa task callback details')
+    try:
+        details, payload_end = _JSON_DECODER.raw_decode(line, match.end())
+    except ValueError:
+        raise ValueError('unreadable Maa task callback details')
+    if not isinstance(details, dict):
+        raise ValueError('unreadable Maa task callback details')
+    rest = line[payload_end:]
+    if 'msg=' in match[0]:
+        if re.fullmatch(r'\s*\]\s*', rest) is None:
+            raise ValueError('unreadable Maa task callback details')
+        return match[1], details, 'dispatcher'
+    if re.match(r'\s*\]', rest) is None:
+        raise ValueError('unreadable Maa task callback details')
+    return match[1], details, 'agent_sink'
+
+
+def _hash_identity(details):
+    """The hash field as a comparable identity string, or None.
+
+    Convention: a missing field and an explicit null both mean the copy
+    carries no hash and does not participate in comparison (membership is
+    decided by key presence, never by a None value). A string is the
+    identity. Any other type — number, array, object, boolean — cannot be
+    read as an identity and counts as an unreadable callback.
+    """
+    if 'hash' not in details:
+        return None
+    value = details['hash']
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError('unreadable Maa task callback details')
+    return value
+
+
+def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance, file_starts=()):
+    """Judge one run from its native rows.
+
+    file_starts carries the frame_lines indexes where a fresh native log
+    file (one that did not exist, or was empty, when the run's cursor was
+    bound) begins: physical rotation boundaries. The root rewrites its
+    init marker at the head of every rotated file, so a second marker is
+    a rotation only there; any other second marker — mid-file, in the
+    grown tail of an existing file, whatever its timestamp says, and
+    clock rollback can make stale rows carry later ones — stays an
+    ambiguous re-initialization.
+    """
     initialized = False
+    marker_seen = False
     submitted, statuses, entries, starts = [], {}, {}, set()
+    hash_reference = {}
     quit_seen = False
-    for line in frame_lines:
+    for index, line in enumerate(frame_lines):
         event = FRAME.fullmatch(line)
         if not event:
             continue
         if int(event['pid']) != root_pid:
             raise ValueError('MaaFramework log writer is not owned root')
         if '[Logger] MAA Process Start' in line:
-            initialized = True
-        callback = EVENT.search(line)
+            if marker_seen and index not in file_starts:
+                raise ValueError('MaaFramework root initialization is ambiguous')
+            marker_seen = initialized = True
+        callback = task_event(line)
         if callback:
-            details = json.loads(callback[2])
+            event_name, details, form = callback
             task_id = details.get('task_id')
             if type(task_id) is not int or task_id <= 0:
                 raise ValueError('invalid Maa task identity')
-            if callback[1] == 'Starting':
+            if event_name == 'Starting':
                 starts.add(task_id)
             else:
-                if task_id in statuses:
-                    raise ValueError('duplicate Maa task terminal callback')
-                event_name = callback[1]
+                # Normalize before any copy comparison (issue #30): a
+                # Succeeded whose details carry reason == 'cancelled' is
+                # the assistant force-stopping the task — a different
+                # outcome from a plain Succeeded, so a cancelled copy and
+                # a plain copy of one event are a conflict, never merged.
+                outcome = event_name
                 if event_name == 'Succeeded' and details.get('reason') == 'cancelled':
-                    # The assistant force-stopped this task and its own
-                    # callback says so (issue #30): never count it as success.
-                    event_name = 'Cancelled'
-                statuses[task_id] = event_name
+                    outcome = 'Cancelled'
+                seen = statuses.get(task_id)
+                if seen is not None:
+                    if seen[0] != outcome:
+                        raise ValueError('duplicate Maa task terminal callback')
+                    # The same terminal event is logged through several
+                    # sites in one process — on the real machine once by
+                    # the dispatcher and once per in-process agent client,
+                    # so the agent sink form legitimately appears twice.
+                    # All copies the root writer produced were field-equal
+                    # in the observed round (verified per writer pid; rows
+                    # written by the separate agent processes may differ
+                    # and never reach this judgment). The hash — the task
+                    # identity the framework stamps — is the field this
+                    # judgment keys on: the first copy that carries it
+                    # becomes the reference, and every later copy of the
+                    # same event compares against that reference, wherever
+                    # hash-less copies sit. A different outcome for the
+                    # same task blocks in any form.
+                    identity = _hash_identity(details)
+                    if identity is not None:
+                        if task_id in hash_reference:
+                            if identity != hash_reference[task_id]:
+                                raise ValueError('Maa task terminal callbacks disagree about the task')
+                        else:
+                            hash_reference[task_id] = identity
+                    continue
+                statuses[task_id] = (outcome, form, details)
+                identity = _hash_identity(details)
+                if identity is not None:
+                    hash_reference[task_id] = identity
                 entries[task_id] = details.get('entry', str(task_id))
     for line in gui_lines:
         event = GUI.fullmatch(line)
@@ -274,7 +402,7 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
             continue
         message = event['message']
         prefix = f'实例 {instance}: 任务已提交, task_ids: '
-        if message.startswith(prefix):
+        if event['tag'] == 'Task' and message.startswith(prefix):
             ids = json.loads(message[len(prefix):])
             if not isinstance(ids, list) or not ids or any(type(i) is not int or i <= 0 for i in ids) or len(set(ids)) != len(ids):
                 raise ValueError('invalid submitted Maa task list')
@@ -285,8 +413,8 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
     # without a terminal callback is unfinished work, never confirmed success.
     complete = (initialized and len(submitted) == 1 and set(submitted[0]) == set(statuses)
                 and starts == set(submitted[0]) and quit_seen)
-    failed = [entries[i] for i, status in statuses.items() if status == 'Failed']
-    aborted = [entries[i] for i, status in statuses.items() if status == 'Cancelled']
+    failed = [entries[i] for i, status in statuses.items() if status[0] == 'Failed']
+    aborted = [entries[i] for i, status in statuses.items() if status[0] == 'Cancelled']
     status = 'completion_unconfirmed'
     if initialized and exit_code is not None and exit_code != 0:
         status = 'failed'
@@ -295,12 +423,15 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
         status = 'partial_failure' if failed or aborted else 'success'
     result = {'status': status, 'exit_code': exit_code, 'writer_verified': initialized,
               'instance_name': instance, 'submitted_batches': submitted,
-              'task_statuses': {str(k): v for k, v in statuses.items()},
+              'task_statuses': {str(k): v[0] for k, v in statuses.items()},
               'failed_applications': failed, 'aborted_applications': aborted,
               'native_quit_seen': quit_seen}
     if status == 'completion_unconfirmed':
-        reason = _unconfirmed_reason(initialized, submitted, statuses, entries,
-                                     starts, quit_seen, exit_code)
+        # The gap-enumerating helper judges plain task→outcome mappings;
+        # hand it the normalized view, never the internal tuples.
+        reason = _unconfirmed_reason(initialized, submitted,
+                                     {k: v[0] for k, v in statuses.items()},
+                                     entries, starts, quit_seen, exit_code)
         if reason:
             # The reason enumerates every evidence gap that keeps this
             # round unconfirmed, so the UI may show this text instead of
@@ -313,6 +444,7 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance):
 def observe(cursor, exit_code, root_pid, owned):
     try:
         frames, gui = [], []
+        file_starts = set()
         auxiliary_writers = {}
         lower = cursor.captured_at_ns / 1e9 - 1
         if not any(r.get('pid') == root_pid and r.get('in_owned_job') is True for r in owned):
@@ -337,15 +469,22 @@ def observe(cursor, exit_code, root_pid, owned):
             # Native autoClearLogsOnLaunch may delete/replace the logs. A fresh
             # file still must prove this run's timestamp and exact root writer.
             content = content[:content.rfind(b'\n') + 1]
+            native = path.name.startswith('maafw')
+            # A rotation boundary is the physical head of a file that did
+            # not exist (or was empty) when the cursor was bound — a new
+            # or replaced log. A grown tail of an existing file is
+            # ordinary continuation and never opens a boundary.
+            fresh_file = not old or old[0] == 0
+            first_native_line = True
             for line in content.decode('utf-8', errors='strict').splitlines():
-                event = FRAME.fullmatch(line) if path.name.startswith('maafw') else GUI.fullmatch(line)
+                event = FRAME.fullmatch(line) if native else GUI.fullmatch(line)
                 if not event:
                     continue
-                fmt = '%Y-%m-%d %H:%M:%S.%f' if path.name.startswith('maafw') else '%Y-%m-%d %H:%M:%S'
+                fmt = '%Y-%m-%d %H:%M:%S.%f' if native else '%Y-%m-%d %H:%M:%S'
                 stamp = datetime.strptime(event['time'], fmt).timestamp()
                 if stamp < lower:
                     raise ValueError('MaaEnd log contains old events after replacement')
-                if path.name.startswith('maafw') and int(event['pid']) != root_pid:
+                if native and int(event['pid']) != root_pid:
                     # MaaFramework's agent uses the same native log. Only an
                     # observed Job-owned installation agent may write alongside
                     # the root; its initialization/callbacks cannot prove the
@@ -358,8 +497,17 @@ def observe(cursor, exit_code, root_pid, owned):
                         raise ValueError('MaaFramework agent log predates owned process')
                     auxiliary_writers[writer['pid']] = writer
                     continue
-                (frames if path.name.startswith('maafw') else gui).append(line)
-        result = evaluate(frames, gui, exit_code, root_pid, cursor.instance)
+                if native:
+                    # The init marker legitimately reappears at the head of
+                    # a fresh native file — a rotation — and only there.
+                    if first_native_line:
+                        if fresh_file:
+                            file_starts.add(len(frames))
+                        first_native_line = False
+                    frames.append(line)
+                else:
+                    gui.append(line)
+        result = evaluate(frames, gui, exit_code, root_pid, cursor.instance, file_starts)
         result['auxiliary_log_writers'] = list(auxiliary_writers.values())
         return result
     except (OSError, ValueError, UnicodeError, TypeError) as exc:

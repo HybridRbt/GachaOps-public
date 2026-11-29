@@ -1,7 +1,7 @@
 """Synthetic MXU installations and owned-process logs; never run native apps."""
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import importlib
 import importlib.util
@@ -726,7 +726,7 @@ class MxuCompletionTests(unittest.TestCase):
         native.write_text('\n'.join(s.replace(s[1:24], '2000-01-01 00:00:00.000') for s in frames) + '\n', encoding='utf-8')
         self.assertEqual(self.observe()['status'], 'completion_unconfirmed')
 
-    def test_bad_utf8_incomplete_terminal_and_duplicate_terminal_never_succeed(self):
+    def test_bad_utf8_and_incomplete_terminals_never_succeed_and_repeats_are_one_event(self):
         frames, gui, _, _ = self.cycle()
         self.write_cycle(frames, gui)
         native = self.root / 'debug/maafw.log'
@@ -738,7 +738,14 @@ class MxuCompletionTests(unittest.TestCase):
         native.write_text('\n'.join(frames), encoding='utf-8')
         self.assertEqual(self.observe()['status'], 'completion_unconfirmed')
         self.fresh_cursor()
+        # An exact repeat of a terminal row is the framework's own
+        # multi-site logging (the real round writes the sink form twice):
+        # same event, same facts, one event. A contradictory repeat is
+        # what blocks, in any form.
         self.write_cycle(frames + frames[-1:], gui)
+        self.assertEqual(self.observe()['status'], 'success')
+        self.fresh_cursor()
+        self.write_cycle(frames + [self.sink_event('Failed', 2)], gui)
         self.assertEqual(self.observe()['status'], 'completion_unconfirmed')
 
     def test_complete_batch_cannot_hide_malformed_unknown_or_unfinished_callback(self):
@@ -757,3 +764,160 @@ class MxuCompletionTests(unittest.TestCase):
                 self.assertEqual(self.observe()['status'], 'completion_unconfirmed')
                 self.write_cycle(frames, gui)
                 self.assertEqual(self.observe()['status'], 'completion_unconfirmed')
+
+    # --- live-log line shapes (issue #31): sanitized to the row formats the
+    # reviewed v2.8.8 build actually writes on a real machine, where every
+    # run carries a [MAA]-tagged submission duplicate, TRC-level agent
+    # client tasker events, and a fresh init marker per rotated framework
+    # log. Values are synthetic; only the row grammar mirrors the real log.
+
+    def sink_event(self, status, task_id, pid=123, offset_ms=0, raw_details=None):
+        # The agent client's TRC row. Trailing decorations real rows carry
+        # (for example [trans_arg=true]) are not part of the contract the
+        # judgment reads, so the fixture deliberately omits them.
+        timestamp = (datetime.now() + timedelta(milliseconds=offset_ms)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+        details = raw_details if raw_details is not None else json.dumps(
+            {'entry': 'fixture-task-%d' % task_id, 'hash': '0' * 16,
+             'task_id': task_id, 'uuid': '0000000000ABCDEF'})
+        return (f'[{timestamp}][TRC][Px{pid}][Tx1][AgentClient.cpp][L2893]'
+                f'[MaaNS::AgentNS::ClientNS::AgentClient::tasker_event_sink] '
+                f'[handle=true] [message=Tasker.Task.{status}] '
+                f'[details_json={details}] ')
+
+    def maa_submit(self, task_ids, offset_ms=0):
+        timestamp = (datetime.now() + timedelta(milliseconds=offset_ms)).strftime('%Y-%m-%d %H:%M:%S')
+        return f'{timestamp} INFO  [MAA] 任务已提交, taskIds: {json.dumps(task_ids)}'
+
+    def test_maa_tagged_submission_and_trc_sink_callbacks_are_recognized(self):
+        # The GUI writes every submission twice ([MAA] then [Task], same
+        # fact), and the framework logs each callback at INF with the
+        # dispatcher form and at TRC with the agent client sink form. The
+        # judgment keys on the [Task] line and counts each event once.
+        frames, gui, frame, event = self.cycle()
+        gui.append(self.maa_submit([1, 2]))
+        for task_id in (1, 2):
+            frames.append(self.sink_event('Starting', task_id))
+            frames.append(self.sink_event('Succeeded', task_id))
+        self.write_cycle(frames, gui)
+        result = self.observe()
+        self.assertEqual(result['status'], 'success')
+        self.assertEqual(result['submitted_batches'], [[1, 2]])
+        self.assertEqual(sorted(result['task_statuses']), ['1', '2'])
+
+    def test_maa_or_app_tagged_rows_never_form_a_second_batch(self):
+        # A row tagged [MAA] or [App] that carries the very submission
+        # payload spelling is not a batch: the submitted batch comes from
+        # the [Task] row alone.
+        frames, gui, _, _ = self.cycle()
+        for tag in ('MAA', 'App'):
+            gui.append(f'{datetime.now().strftime("%Y-%m-%d %H:%M:%S")} INFO  [{tag}] '
+                       f'实例 fixture-default: 任务已提交, task_ids: [1, 2]')
+        self.write_cycle(frames, gui)
+        result = self.observe()
+        self.assertEqual(result['status'], 'success')
+        self.assertEqual(result['submitted_batches'], [[1, 2]])
+
+    def test_unreadable_sink_details_block_with_a_reason(self):
+        frames, gui, _, _ = self.cycle()
+        frames.append(self.sink_event('Succeeded', 1, raw_details='{"task_id": 1,}'))
+        self.write_cycle(frames, gui)
+        result = self.observe()
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('unreadable', result.get('reason', ''))
+
+    def test_terminal_event_recorded_in_both_log_forms_counts_once(self):
+        # The same terminal callback from the same root process appears
+        # once by the dispatcher and once per in-process agent client (the
+        # real machine has two, so the sink form appears twice): copies of
+        # one event, in any form and any multiplicity.
+        frames, gui, frame, event = self.cycle()
+        frames.append(self.sink_event('Starting', 1))
+        frames.append(self.sink_event('Succeeded', 1))
+        self.write_cycle(frames, gui)
+        self.assertEqual(self.observe()['status'], 'success')
+
+    def test_conflicting_or_same_form_repeated_terminals_stay_unconfirmed(self):
+        frames, gui, frame, event = self.cycle()
+        frames.append(self.sink_event('Starting', 1))
+        frames.append(self.sink_event('Failed', 1))
+        frames.append(event('Succeeded', 1))
+        self.write_cycle(frames, gui)
+        self.assertEqual(self.observe()['status'], 'completion_unconfirmed')
+        self.fresh_cursor()
+        frames, gui, _, event = self.cycle()
+        frames.append(event('Failed', 2))
+        self.write_cycle(frames, gui)
+        self.assertEqual(self.observe()['status'], 'completion_unconfirmed')
+
+    def test_grown_tail_marker_is_not_a_rotation_boundary(self):
+        # The MXU reader's fresh-file guard, pinned on the observe path: a
+        # file that already exists at bind time grows a second marker in
+        # its new tail — continuation, not rotation.
+        native = self.root / 'debug/maafw.log'
+        native.write_text('old session\n', encoding='utf-8')
+        _, self.cursor = self.mxu.bind_execution(self.current, self.root / 'node')
+        frames, gui, _, _ = self.cycle()
+        with native.open('a', encoding='utf-8') as stream:
+            stream.write('\n'.join(frames) + '\n')
+            later = (datetime.now() + timedelta(milliseconds=300)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+            stream.write(f'[{later}][DBG][Px123][Tx1][Logger] MAA Process Start\n')
+        (self.root / 'debug/2026-11-04-1.log').write_text('\n'.join(gui) + '\n', encoding='utf-8')
+        result = self.observe()
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('ambiguous', result.get('reason', ''))
+
+    def test_marker_at_the_head_of_a_grown_tail_is_not_rotation_either(self):
+        # The tail's first line being a marker must not read as a file
+        # head: after a legitimate fresh-file rotation, a marker starting
+        # the grown tail of the pre-existing file is still ambiguous.
+        native = self.root / 'debug/maafw.log'
+        native.write_text('old session\n', encoding='utf-8')
+        _, self.cursor = self.mxu.bind_execution(self.current, self.root / 'node')
+        frames, gui, frame, event = self.cycle()
+        (self.root / 'debug/maafw.bak.fixture.log').write_text('\n'.join(frames[:3]) + '\n', encoding='utf-8')
+        with native.open('a', encoding='utf-8') as stream:
+            later = (datetime.now() + timedelta(milliseconds=300)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+            stream.write(f'[{later}][DBG][Px123][Tx1][Logger] MAA Process Start\n')
+            stream.write('\n'.join(frames[3:]) + '\n')
+        (self.root / 'debug/2026-11-04-1.log').write_text('\n'.join(gui) + '\n', encoding='utf-8')
+        result = self.observe()
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('ambiguous', result.get('reason', ''))
+
+    def test_rotation_markers_and_their_impostors(self):
+        # Rotation is a file-boundary fact: the root rewrites its init
+        # marker at the head of every rotated native log, and only a
+        # marker there is a rotation. A second marker anywhere else stays
+        # an ambiguous re-initialization — whatever its timestamp says
+        # (a later timestamp is exactly what clock rollback produces).
+        frames, gui, frame, event = self.cycle()
+        rotated_name = 'maafw.bak.2026-11-05-10-00-00.000.log'
+        (self.root / 'debug' / rotated_name).write_text(
+            '\n'.join(frames) + '\n', encoding='utf-8')
+        fresh = [frame('[Logger] MAA Process Start'),
+                 event('Starting', 3), event('Succeeded', 3)]
+        (self.root / 'debug/maafw.log').write_text('\n'.join(fresh) + '\n', encoding='utf-8')
+        gui = [g.replace('task_ids: [1, 2]', 'task_ids: [1, 2, 3]') for g in gui]
+        (self.root / 'debug/2026-11-04-1.log').write_text('\n'.join(gui) + '\n', encoding='utf-8')
+        self.assertEqual(self.observe()['status'], 'success')
+        # A second marker in the middle of a file, later timestamp: the
+        # clock-rollback impostor, still refused.
+        self.fresh_cursor()
+        (self.root / 'debug' / rotated_name).unlink()
+        frames, gui, frame, event = self.cycle()
+        later = (datetime.now() + timedelta(milliseconds=300)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+        frames.append(f'[{later}][DBG][Px123][Tx1][Logger] MAA Process Start')
+        self.write_cycle(frames, gui)
+        result = self.observe()
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('ambiguous', result.get('reason', ''))
+        # The same, but with the earliest timestamp and no conflicting
+        # callback of any kind: a genuine backwards marker, still refused.
+        self.fresh_cursor()
+        frames, gui, _, _ = self.cycle()
+        backwards = (datetime.now() - timedelta(milliseconds=900)).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+        frames.append(f'[{backwards}][DBG][Px123][Tx1][Logger] MAA Process Start')
+        self.write_cycle(frames, gui)
+        result = self.observe()
+        self.assertEqual(result['status'], 'completion_unconfirmed')
+        self.assertIn('ambiguous', result.get('reason', ''))

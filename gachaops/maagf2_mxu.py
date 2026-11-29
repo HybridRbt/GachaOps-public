@@ -530,7 +530,7 @@ def _created(record):
 
 
 def _read_events(cursor, root_pid, agents, root_created):
-    frames, gui, auxiliary = [], [], {}
+    frames, gui, auxiliary, file_starts = [], [], {}, set()
     lower = max(cursor.captured_at_ns / 1e9 - 1, root_created - 1)
     upper = time.time() + 1
     root = Path(cursor.root)
@@ -554,6 +554,12 @@ def _read_events(cursor, root_pid, agents, root_created):
                 raise ValueError('MXU log tail is incomplete')
             content = content[:boundary]
             native = path.name.startswith('maafw')
+            # A rotation boundary is the physical head of a file that did
+            # not exist (or was empty) when the cursor was bound — a new
+            # or replaced log. A grown tail of an existing file is
+            # ordinary continuation and never opens a boundary.
+            fresh_file = not old or old[0] == 0
+            first_native_line = True
             for line in content.decode('utf-8', errors='strict').splitlines():
                 event = (maaend.FRAME if native else maaend.GUI).fullmatch(line)
                 if not event:
@@ -564,10 +570,10 @@ def _read_events(cursor, root_pid, agents, root_created):
                 if not lower <= stamp <= upper:
                     raise ValueError('MXU log predates this run or has an unknown future timestamp')
                 if native and 'Tasker.Task.' in line:
-                    callback = maaend.EVENT.search(line)
+                    callback = maaend.task_event(line)
                     if callback is None or line.count('Tasker.Task.') != 1:
                         raise ValueError('MXU Tasker callback is unsupported or malformed')
-                    details = json.loads(callback[2])
+                    _, details, _ = callback
                     if (not isinstance(details, dict) or type(details.get('task_id')) is not int
                             or details['task_id'] <= 0 or not isinstance(details.get('entry'), str)
                             or not details['entry']):
@@ -581,11 +587,20 @@ def _read_events(cursor, root_pid, agents, root_created):
                 if not native and '任务已提交, task_ids: ' in event['message']:
                     if not event['message'].startswith(f'实例 {cursor.instance}: 任务已提交, task_ids: '):
                         raise ValueError('MXU submitted a different native instance')
-                (frames if native else gui).append(line)
+                if native:
+                    # The init marker legitimately reappears at the head of
+                    # a fresh native file — a rotation — and only there.
+                    if first_native_line:
+                        if fresh_file:
+                            file_starts.add(len(frames))
+                        first_native_line = False
+                    frames.append(line)
+                else:
+                    gui.append(line)
     except (OSError, ValueError, UnicodeError, TypeError, KeyError) as exc:
         cursor.log_error = str(exc)
         raise
-    return frames, gui, auxiliary
+    return frames, gui, auxiliary, file_starts
 
 
 def observe(cursor, exit_code, root_pid, owned):
@@ -615,11 +630,8 @@ def observe(cursor, exit_code, root_pid, owned):
             if record['pid'] in agents:
                 raise ValueError('MXU agent process identity is ambiguous')
             agents[record['pid']] = record
-        frames, gui, auxiliary = _read_events(cursor, root_pid, agents, created)
-        starts = sum('[Logger] MAA Process Start' in line for line in frames)
-        if starts > 1:
-            raise ValueError('MXU root initialization is ambiguous')
-        result = maaend.evaluate(frames, gui, exit_code, root_pid, cursor.instance)
+        frames, gui, auxiliary, file_starts = _read_events(cursor, root_pid, agents, created)
+        result = maaend.evaluate(frames, gui, exit_code, root_pid, cursor.instance, file_starts)
         result['auxiliary_log_writers'] = list(auxiliary.values())
         return result
     except (OSError, ValueError, UnicodeError, TypeError, KeyError) as exc:
