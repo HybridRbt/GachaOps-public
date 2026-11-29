@@ -176,7 +176,9 @@ FRAME = re.compile(r'^\[(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\]\[
 # submitted batch is read only from [Task] rows — the completion marker
 # arrives on [App] rows, and a submission payload on any other tag is not
 # a batch (the GUI's own [MAA] duplicates spell their field differently
-# and must stay inert).
+# and must stay inert). A log whose submission rows carry only [App] (or
+# another) tag therefore has no batch and reads as completion-
+# unconfirmed.
 GUI = re.compile(r'^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \w+\s+\[(?P<tag>Task|App|MAA)\] (?P<message>.*)$')
 # The tasker event marker, recognized first: whichever logging site wrote
 # the row, a row that carries it is a callback row. The same events

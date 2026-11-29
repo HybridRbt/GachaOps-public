@@ -7,4 +7,4 @@
 
 离线验证使用合成 fixture，入口为 tests/test_endfield_native_start.py、tests/test_manual_game.py；完整命令 `python -m unittest discover -s tests -v`。离线测试和历史链路不代表当前版本的实机验收。
 
-保留全局锁、共享 journal、Job 所有权及 borrowed_game；完成、排他或清理不确定停止全链。真实助手、游戏及账号操作必须有对应授权。新增适配器见[开发契约](ADDING_ADAPTER.md)。
+保留全局锁、共享 journal、Job 所有权及 borrowed_game；完成、排他或清理不确定停止全链。完成判定只以带 [Task] 标签的提交名单为准：只有 [App] 标签提交名单的日志不会确认为完成，结果是「结果未确认」。真实助手、游戏及账号操作必须有对应授权。新增适配器见[开发契约](ADDING_ADAPTER.md)。
