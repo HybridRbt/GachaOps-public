@@ -193,6 +193,68 @@ _JSON_DECODER = json.JSONDecoder()
 # directly and keeps its own skip-vs-block semantics; task_event above is
 # the strict recognizer the MaaEnd/MXU judgments use.
 EVENT = re.compile(r'\[msg=Tasker\.Task\.(Starting|Succeeded|Failed)\] \[details=(\{.*\})\]\s*$')
+# Terminal states in user-facing wording for the unconfirmed-reason text.
+TERMINAL_TEXT = {'Succeeded': '成功', 'Failed': '失败', 'Cancelled': '被助手中止'}
+
+
+def _unconfirmed_reason(initialized, submitted, statuses, entries, starts,
+                        quit_seen, exit_code):
+    """Concrete, callback-derived cause for a completion-unconfirmed round.
+
+    Enumerates every evidence gap that keeps the round unconfirmed — the
+    wording describes observed evidence, never assistant intent: which
+    submitted tasks finished and how, which lack start or terminal
+    callbacks, callbacks outside the batch, and missing init marker, quit
+    marker or exit code. Every condition that fails `complete` (or the
+    exit code) appears here, so the reason always explains why the round
+    is unconfirmed; None is impossible for a round judged unconfirmed
+    through this helper's inputs.
+    """
+    parts = []
+    if not initialized:
+        parts.append('未观察到框架初始化标记')
+    if not submitted:
+        parts.append('未观察到任务提交名单')
+    elif len(submitted) > 1:
+        parts.append(f'观察到 {len(submitted)} 次任务提交名单')
+    else:
+        batch = set(submitted[0])
+        for task_id in submitted[0]:
+            if task_id not in statuses:
+                continue
+            state = TERMINAL_TEXT.get(statuses[task_id], statuses[task_id])
+            entry = entries[task_id]
+            if entry == str(task_id):
+                parts.append(f'任务（编号 {task_id}）已结束：{state}')
+            else:
+                parts.append(f'任务 {entry}（编号 {task_id}）已结束：{state}')
+        never_started = sorted(i for i in batch if i not in statuses and i not in starts)
+        unfinished = sorted(i for i in batch if i not in statuses and i in starts)
+        ended_without_start = sorted(i for i in batch if i in statuses and i not in starts)
+        outside_starts = sorted(starts - batch)
+        outside_terminals = sorted(set(statuses) - batch)
+        if never_started:
+            parts.append(f'{len(never_started)} 个任务没有观察到开始回调（编号 '
+                         + '、'.join(map(str, never_started)) + '）')
+        if unfinished:
+            parts.append(f'{len(unfinished)} 个任务已开始但未收到结束回调（编号 '
+                         + '、'.join(map(str, unfinished)) + '）')
+        if ended_without_start:
+            parts.append(f'{len(ended_without_start)} 个任务已结束但没有观察到开始回调（编号 '
+                         + '、'.join(map(str, ended_without_start)) + '）')
+        if outside_starts:
+            parts.append('名单之外观察到开始回调（编号 '
+                         + '、'.join(map(str, outside_starts)) + '）')
+        if outside_terminals:
+            parts.append('名单之外观察到结束回调（编号 '
+                         + '、'.join(map(str, outside_terminals)) + '）')
+    if not quit_seen:
+        parts.append('未观察到助手退出标记')
+    if exit_code is None:
+        parts.append('未观察到进程退出码')
+    if not parts:
+        return None
+    return '；'.join(parts)
 
 
 def task_event(line):
@@ -289,9 +351,17 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance, file_starts=
             if event_name == 'Starting':
                 starts.add(task_id)
             else:
+                # Normalize before any copy comparison (issue #30): a
+                # Succeeded whose details carry reason == 'cancelled' is
+                # the assistant force-stopping the task — a different
+                # outcome from a plain Succeeded, so a cancelled copy and
+                # a plain copy of one event are a conflict, never merged.
+                outcome = event_name
+                if event_name == 'Succeeded' and details.get('reason') == 'cancelled':
+                    outcome = 'Cancelled'
                 seen = statuses.get(task_id)
                 if seen is not None:
-                    if seen[0] != event_name:
+                    if seen[0] != outcome:
                         raise ValueError('duplicate Maa task terminal callback')
                     # The same terminal event is logged through several
                     # sites in one process — on the real machine once by
@@ -305,7 +375,7 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance, file_starts=
                     # judgment keys on: the first copy that carries it
                     # becomes the reference, and every later copy of the
                     # same event compares against that reference, wherever
-                    # hash-less copies sit. A different event name for the
+                    # hash-less copies sit. A different outcome for the
                     # same task blocks in any form.
                     identity = _hash_identity(details)
                     if identity is not None:
@@ -315,7 +385,7 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance, file_starts=
                         else:
                             hash_reference[task_id] = identity
                     continue
-                statuses[task_id] = (event_name, form, details)
+                statuses[task_id] = (outcome, form, details)
                 identity = _hash_identity(details)
                 if identity is not None:
                     hash_reference[task_id] = identity
@@ -338,15 +408,31 @@ def evaluate(frame_lines, gui_lines, exit_code, root_pid, instance, file_starts=
     complete = (initialized and len(submitted) == 1 and set(submitted[0]) == set(statuses)
                 and starts == set(submitted[0]) and quit_seen)
     failed = [entries[i] for i, status in statuses.items() if status[0] == 'Failed']
+    aborted = [entries[i] for i, status in statuses.items() if status[0] == 'Cancelled']
     status = 'completion_unconfirmed'
     if initialized and exit_code is not None and exit_code != 0:
         status = 'failed'
     elif complete and exit_code == 0:
-        status = 'partial_failure' if failed else 'success'
-    return {'status': status, 'exit_code': exit_code, 'writer_verified': initialized,
-            'instance_name': instance, 'submitted_batches': submitted,
-            'task_statuses': {str(k): v[0] for k, v in statuses.items()},
-            'failed_applications': failed, 'native_quit_seen': quit_seen}
+        # A force-stopped task never makes the round a success.
+        status = 'partial_failure' if failed or aborted else 'success'
+    result = {'status': status, 'exit_code': exit_code, 'writer_verified': initialized,
+              'instance_name': instance, 'submitted_batches': submitted,
+              'task_statuses': {str(k): v[0] for k, v in statuses.items()},
+              'failed_applications': failed, 'aborted_applications': aborted,
+              'native_quit_seen': quit_seen}
+    if status == 'completion_unconfirmed':
+        # The gap-enumerating helper judges plain task→outcome mappings;
+        # hand it the normalized view, never the internal tuples.
+        reason = _unconfirmed_reason(initialized, submitted,
+                                     {k: v[0] for k, v in statuses.items()},
+                                     entries, starts, quit_seen, exit_code)
+        if reason:
+            # The reason enumerates every evidence gap that keeps this
+            # round unconfirmed, so the UI may show this text instead of
+            # the canned unknown-cause block.
+            result['reason'] = reason
+            result['cause_observed'] = True
+    return result
 
 
 def observe(cursor, exit_code, root_pid, owned):
