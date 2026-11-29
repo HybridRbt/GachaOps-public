@@ -618,3 +618,57 @@ class MaaEndPhysicalRotationTests(unittest.TestCase):
         result = maaend.evaluate(frames, logs, None, 123, '全套日常')
         self.assertEqual(result['status'], 'completion_unconfirmed')
         self.assertIn('未观察到进程退出码', result['reason'])
+
+
+class MaaEndCancelledMergeTests(unittest.TestCase):
+    """The #30 cancellation outcome on the #31 multi-copy reality: every
+    copy of one event must agree about the outcome — plain success and
+    force-stop never merge — and consistent cancellations dedup like any
+    other event, in any form and multiplicity."""
+
+    @staticmethod
+    def logs_for(ids):
+        return [gui_tagged('Task', f'实例 全套日常: 任务已提交, task_ids: {json.dumps(ids)}'),
+                gui('自动执行任务完成，关闭自身')]
+
+    def test_consistent_cancellation_across_forms_is_one_aborted_event(self):
+        frames = [frame('[Logger] MAA Process Start'), event('Starting', 1),
+                  cancelled_event(1),
+                  sink_event('Succeeded', 1, extra={'reason': 'cancelled'}),
+                  sink_event('Succeeded', 1, extra={'reason': 'cancelled'}),
+                  event('Starting', 2), event('Succeeded', 2)]
+        result = maaend.evaluate(frames, self.logs_for([1, 2]), 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'partial_failure')
+        self.assertEqual(result['aborted_applications'], ['task-1'])
+        self.assertEqual(result['failed_applications'], [])
+        self.assertEqual(result['task_statuses'], {'1': 'Cancelled', '2': 'Succeeded'})
+
+    def test_plain_success_and_cancelled_copies_of_one_event_conflict(self):
+        for second in (cancelled_event(1), sink_event('Succeeded', 1, extra={'reason': 'cancelled'})):
+            with self.subTest(copy='sink' if 'details_json' in second else 'dispatcher'):
+                for order in ((event('Succeeded', 1), second), (second, event('Succeeded', 1))):
+                    with self.subTest(cancelled_first=order[0] is second):
+                        frames = [frame('[Logger] MAA Process Start'), event('Starting', 1), *order]
+                        with self.assertRaisesRegex(ValueError, 'duplicate'):
+                            maaend.evaluate(frames, self.logs_for([1]), 0, 123, '全套日常')
+
+    def test_same_form_repeated_cancellation_counts_once(self):
+        frames = [frame('[Logger] MAA Process Start'), event('Starting', 1),
+                  cancelled_event(1), cancelled_event(1), cancelled_event(1)]
+        result = maaend.evaluate(frames, self.logs_for([1]), 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'partial_failure')
+        self.assertEqual(result['aborted_applications'], ['task-1'])
+        self.assertEqual(result['task_statuses'], {'1': 'Cancelled'})
+
+    def test_failed_with_cancelled_reason_stays_a_failure(self):
+        failed_cancelled = frame('[Utils/EventDispatcher.hpp][L65][notify] !!!OnEventNotify!!! '
+                                 '[handle=true] [msg=Tasker.Task.Failed] [details='
+                                 + json.dumps({'task_id': 1, 'entry': 'task-1',
+                                               'reason': 'cancelled'}) + ']')
+        frames = [frame('[Logger] MAA Process Start'), event('Starting', 1), failed_cancelled,
+                  event('Starting', 2), event('Succeeded', 2)]
+        result = maaend.evaluate(frames, self.logs_for([1, 2]), 0, 123, '全套日常')
+        self.assertEqual(result['status'], 'partial_failure')
+        self.assertEqual(result['failed_applications'], ['task-1'])
+        self.assertEqual(result['aborted_applications'], [])
+        self.assertEqual(result['task_statuses'], {'1': 'Failed', '2': 'Succeeded'})

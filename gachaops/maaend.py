@@ -269,9 +269,13 @@ def task_event(line):
 
     The payload is located by decoding JSON from the envelope's end
     (raw_decode), so strings containing ']', arrays, nested objects and
-    escapes run to their true end. The closing envelope ']' must follow
-    the payload; the dispatcher form allows nothing after it (trailing
-    whitespace excepted), the sink form may carry trailing decorations.
+    escapes run to their true end. The payload must start immediately
+    after 'details=' / 'details_json=' — raw_decode does not skip
+    whitespace, and observed rows carry the brace tight against the
+    equals sign, so a spaced payload reads as unreadable. The closing
+    envelope ']' must follow the payload; the dispatcher form allows
+    nothing after it (trailing whitespace excepted), the sink form may
+    carry trailing decorations.
     """
     if EVENT_MARKER.search(line) is None:
         return None
